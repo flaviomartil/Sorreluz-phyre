@@ -1,4 +1,4 @@
-"""Hardware-as-Code generators: 7-stage Markdown Dossier, BOM CSV, and starter CadQuery CAD."""
+"""Hardware-as-Code generators: 7-stage Markdown Dossier, BOM CSV, and starter CadQuery/build123d CAD."""
 
 from __future__ import annotations
 
@@ -602,6 +602,157 @@ if __name__ == "__main__":
     cq.exporters.export(model, "{safe_name}_enclosure.step")
     cq.exporters.export(model, "{safe_name}_enclosure.stl")
     print("Exported {safe_name}_enclosure.step and {safe_name}_enclosure.stl")
+'''
+
+
+def generate_build123d_script(project: PhysicalProject) -> str:
+    """Generate a parametric build123d script from the project's geometry primitives or enclosure.
+
+    Uses the same single source of truth as the CadQuery starter: when
+    ``project.geometry_primitives`` is populated every ``box`` and
+    ``cylinder`` primitive is emitted (with its ``axis``, ``tilt_x_deg``,
+    and ``module_id`` recorded in a comment); otherwise a hollow fallback
+    enclosure shell is emitted from ``project.enclosure``. Primitive
+    coordinates use a +Y-up / +Z-front frame and are mapped to build123d's
+    +Z-up frame exactly as in :func:`render_cad_starter_script`:
+    center ``(x_mm, z_mm, y_mm + height_mm / 2)`` and box size
+    ``(sx_mm, sz_mm, sy_mm)``. The returned string is plain Python text;
+    build123d is only required to run it, not to generate it.
+    """
+    enc = project.enclosure
+    safe_name = re.sub(r"[^A-Za-z0-9_]+", "_", project.project_name).strip("_") or "project"
+    safe_title = " ".join(str(project.target_product_name).split()).replace('"""', '"') or safe_name
+    safe_notes = " ".join(str(enc.notes or "Clean-room parametric envelope.").split()).replace('"""', '"')
+    primitives = list(project.geometry_primitives or [])
+
+    needs_align = False
+    needs_cylinder = False
+    needs_rot = False
+
+    if primitives:
+        archetype = "primitive_assembly"
+        body_lines = [
+            "    # Archetype: primitive_assembly (universal product-agnostic 3D solid primitives)",
+            "    parts = []",
+        ]
+        for idx, p in enumerate(primitives):
+            shape = " ".join(str(p.shape or "box").split()).lower() or "box"
+            axis = " ".join(str(p.axis or "y").split()).lower() or "y"
+            module_id = " ".join(str(p.module_id or "M1").split()) or "M1"
+            label = " ".join(str(p.label).split())
+            body_lines.append(
+                f"    # p_{idx}: {label} | shape={shape} axis={axis} "
+                f"tilt_x_deg={p.tilt_x_deg:.2f} module_id={module_id}"
+            )
+            factors = [
+                f"Pos({p.x_mm:.2f}, {p.z_mm:.2f}, {p.y_mm:.2f} + e.height_mm / 2.0)"
+            ]
+            if shape == "cylinder":
+                needs_cylinder = True
+                if abs(p.tilt_x_deg) > 1e-3:
+                    factors.append(f"Rot(X={p.tilt_x_deg:.2f})")
+                    needs_rot = True
+                # build123d Cylinder is Z-aligned by default; primitive axis
+                # y is up (maps to CAD Z), z is front (maps to CAD Y), x is CAD X.
+                if axis == "z":
+                    factors.append("Rot(X=90.0)")
+                    needs_rot = True
+                elif axis == "x":
+                    factors.append("Rot(Y=90.0)")
+                    needs_rot = True
+                factors.append(
+                    f"Cylinder(radius={max(1.0, p.sx_mm / 2.0):.2f}, "
+                    f"height={max(1.0, p.sy_mm):.2f})"
+                )
+            else:
+                if abs(p.tilt_x_deg) > 1e-3:
+                    factors.append(f"Rot(X={p.tilt_x_deg:.2f})")
+                    needs_rot = True
+                factors.append(
+                    f"Box({max(1.0, p.sx_mm):.2f}, {max(1.0, p.sz_mm):.2f}, "
+                    f"{max(1.0, p.sy_mm):.2f})"
+                )
+            body_lines.append(f"    p_{idx} = {' * '.join(factors)}")
+            body_lines.append(f"    parts.append(p_{idx})")
+        body_lines.append("    assembly = parts[0]")
+        body_lines.append("    for part in parts[1:]:")
+        body_lines.append("        assembly = assembly + part  # union")
+        body_code = "\n".join(body_lines)
+    else:
+        archetype = "generic_shell"
+        needs_align = True
+        body_code = """    # Archetype: generic_shell (fallback enclosure shell from enclosure dimensions)
+    outer = Box(
+        e.width_mm, e.depth_mm, e.height_mm,
+        align=(Align.CENTER, Align.CENTER, Align.MIN),
+    )
+    cavity = (
+        Pos(0.0, 0.0, e.wall_mm)
+        * Box(
+            max(1.0, e.width_mm - 2.0 * e.wall_mm),
+            max(1.0, e.depth_mm - 2.0 * e.wall_mm),
+            e.height_mm,
+            align=(Align.CENTER, Align.CENTER, Align.MIN),
+        )
+    )
+    assembly = outer - cavity  # hollow enclosure shell, open at the top"""
+
+    import_names: list[str] = []
+    if needs_align:
+        import_names.append("Align")
+    import_names.append("Box")
+    if needs_cylinder:
+        import_names.append("Cylinder")
+    import_names.append("Pos")
+    if needs_rot:
+        import_names.append("Rot")
+    import_names.extend(["export_step", "export_stl"])
+    import_line = ", ".join(import_names)
+
+    return f'''"""
+{safe_title} - Parametric build123d Enclosure ({archetype})
+Generated automatically by PhyRE (PHYsical Reverse Engineering Engine).
+
+Envelope: {enc.width_mm:.1f} mm (W) x {enc.depth_mm:.1f} mm (D) x {enc.height_mm:.1f} mm (H)
+Wall thickness: {enc.wall_mm:.1f} mm
+Build goal: {project.build_goal}
+Notes: {safe_notes}
+
+Primitive coordinate mapping (+Y up, +Z front -> build123d +Z up):
+    center = (x_mm, z_mm, y_mm + height_mm / 2)
+    box size = (sx_mm, sz_mm, sy_mm)
+    cylinder radius = sx_mm / 2, height = sy_mm
+    cylinder axis y -> Z, z -> Y, x -> X (applied before tilt_x_deg rotation)
+
+Usage:
+    pip install build123d
+    python build123d_starter.py
+"""
+
+from dataclasses import dataclass
+
+from build123d import {import_line}
+
+
+@dataclass(frozen=True)
+class Envelope:
+    width_mm: float = {enc.width_mm:.1f}
+    depth_mm: float = {enc.depth_mm:.1f}
+    height_mm: float = {enc.height_mm:.1f}
+    wall_mm: float = {enc.wall_mm:.1f}
+
+
+def build_chassis(e: Envelope = Envelope()):
+{body_code}
+
+    return assembly
+
+
+if __name__ == "__main__":
+    model = build_chassis()
+    export_step(model, "{safe_name}_build123d.step")
+    export_stl(model, "{safe_name}_build123d.stl")
+    print("Exported {safe_name}_build123d.step and {safe_name}_build123d.stl")
 '''
 
 
