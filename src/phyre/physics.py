@@ -913,11 +913,18 @@ _BATTERY_LITHIUM_HINTS = (
 _BATTERY_CELL_HINTS = ("18650", "21700", "26650", "32700", "14500", "18350", "18500", "10440")
 _BATTERY_NON_LITHIUM_HINTS = (
     "lead-acid", "lead acid", "sealed acid", "agm battery", "nicd", "ni-cd",
-    "ni-mh", "nimh", "nickel-metal", "nickel metal", "nickel-cadmium",
+    "ni-mh", "nimh", "nickel-metal", "nickel metal", "nickel-cadmium", "alkaline",
 )
 _BATTERY_MANAGEMENT_HINTS = (
     "battery management", "bms board", "bms module", "bms pcb",
     "protection board", "pcm board",
+)
+# Accessories / primary cells that mention a battery but are not a rechargeable
+# lithium pack: chargers, holders, cables, coin/button cells, and alkaline cells.
+_BATTERY_NON_PACK_HINTS = (
+    "charger", "charging", "holder", "cable", "coin cell", "coin-cell", "coin battery",
+    "button cell", "button-cell", "alkaline",
+    "cr2032", "cr2016", "cr2025", "cr2450",
 )
 _BATTERY_PROTECTION_TOKENS = (
     "bms", "battery management", "protection circuit", "protection board",
@@ -931,6 +938,8 @@ _BATTERY_PROTECTION_TOKENS = (
 
 def _battery_chemistry(text_low: str) -> str | None:
     """Classify a BOM line as a lifepo4 pack, a li_ion pack, or not a lithium battery."""
+    if any(h in text_low for h in _BATTERY_NON_PACK_HINTS):
+        return None
     has_lithium = any(h in text_low for h in _BATTERY_LITHIUM_HINTS) or any(
         h in text_low for h in _BATTERY_CELL_HINTS
     )
@@ -943,6 +952,28 @@ def _battery_chemistry(text_low: str) -> str | None:
     if "battery" in text_low:
         return "li_ion"
     return None
+
+
+_BATTERY_NEGATION_BEFORE_RE = re.compile(
+    r"\b(?:no|not|without|missing|lack|lacks|lacking|absent|none|omitted|excluded|excluding|never|unfitted|uninstalled|isn't|isnt|doesn't|doesnt|don't|dont)\b(?:[\s\-]+\w+){0,5}[\s\-]*$",
+    re.IGNORECASE,
+)
+_BATTERY_NEGATION_AFTER_RE = re.compile(
+    r"[\s\-]*(?:(?::|=)[\s\-]*)?(?:(?:is|was)\s+)?(?:not|never|absent|missing|omitted|none|excluded|free)\b",
+    re.IGNORECASE,
+)
+
+
+def _battery_protection_token_negated(blob: str, start: int, end: int) -> bool:
+    """Return True when a protection-token match is negated in its clause (e.g. 'no BMS fitted')."""
+    clause_start = max(blob.rfind(d, 0, start) for d in ".;,\n") + 1
+    ends = [i for i in (blob.find(d, end) for d in ".;,\n") if i != -1]
+    clause_end = min(ends) if ends else len(blob)
+    before = blob[max(clause_start, start - 45) : start]
+    after = blob[end : min(clause_end, end + 35)]
+    if _BATTERY_NEGATION_BEFORE_RE.search(before):
+        return True
+    return bool(_BATTERY_NEGATION_AFTER_RE.match(after))
 
 
 def _battery_protection_present(project: PhysicalProject) -> bool:
@@ -965,7 +996,11 @@ def _battery_protection_present(project: PhysicalProject) -> bool:
         f"{t.name} {t.target_unknown} {t.test_method} {t.pass_criteria}" for t in project.validation_tests
     ).lower()
     blob = "\n".join([bom_blob, contract_blob, fmea_blob, firmware_blob, test_blob])
-    return any(token in blob for token in _BATTERY_PROTECTION_TOKENS)
+    for token in _BATTERY_PROTECTION_TOKENS:
+        for match in re.finditer(rf"(?<!\w){re.escape(token)}(?!\w)", blob):
+            if not _battery_protection_token_negated(blob, match.start(), match.end()):
+                return True
+    return False
 
 
 def _battery_energy_wh(text: str) -> float | None:
@@ -1020,12 +1055,36 @@ def _battery_volume_l(text: str) -> float | None:
     return None
 
 
+_BATTERY_TEMP_CUES = ("temperature", "temp", "ambient", "storage")
+
+
 def _battery_declared_c_rate(text: str) -> float | None:
-    """Extract a stated continuous discharge C-rate, preferring 'continuous' phrasing."""
+    """Extract a stated continuous discharge C-rate, preferring 'continuous' phrasing.
+
+    Temperature mentions such as 'continuous discharge max 60C' are not C-rates:
+    implausibly large values and values sitting in a temperature context are skipped.
+    """
     for pattern in _BATTERY_C_RATE_RES:
-        m = pattern.search(text)
-        if m:
-            return round(float(m.group(1)), 2)
+        for m in pattern.finditer(text):
+            value = float(m.group(1))
+            if value > 30.0:
+                continue
+            num_start = m.start(1)
+            before = text[max(0, num_start - 50) : num_start].lower()
+            before = before[max(before.rfind(d) for d in ".;,") + 1 :]
+            after = text[m.end() : m.end() + 30].lower()
+            after_ends = [after.find(d) for d in ".;," if after.find(d) != -1]
+            if after_ends:
+                after = after[: min(after_ends)]
+            if num_start > 0 and text[num_start - 1] == "-":
+                continue
+            if any(cue in before for cue in _BATTERY_TEMP_CUES) or any(
+                cue in after for cue in _BATTERY_TEMP_CUES
+            ):
+                continue
+            if "°" in after[:5] or after.lstrip().startswith(("deg", "degrees")):
+                continue
+            return round(value, 2)
     return None
 
 
@@ -1123,6 +1182,10 @@ def _evaluate_battery_packs(project: PhysicalProject) -> tuple[list[dict[str, An
             elif ah_m:
                 energy_wh = round(voltage_v * float(ah_m.group(1)), 2)
         capacity_ah = _battery_capacity_ah(text, energy_wh, voltage_v)
+        # A row listing several cells (e.g. four 18650s) forms a pack whose total
+        # capacity at the stated voltage is qty x the per-cell capacity.
+        if capacity_ah and item.proto_qty and item.proto_qty > 1:
+            capacity_ah = round(capacity_ah * item.proto_qty, 3)
         mass_kg = _battery_mass_kg(text)
         volume_l = _battery_volume_l(text)
 
@@ -1191,11 +1254,23 @@ def _evaluate_battery_packs(project: PhysicalProject) -> tuple[list[dict[str, An
             declared_c = round(contract_rating_a / capacity_ah, 2)
 
         required_c: float | None = None
+        load_c: float | None = None
         if active_load_watts > 0 and voltage_v and capacity_ah:
-            required_c = round((active_load_watts / voltage_v) / capacity_ah, 2)
+            load_c = round((active_load_watts / voltage_v) / capacity_ah, 2)
+            required_c = load_c
+        contract_c: float | None = None
         if contract_operating_a and capacity_ah:
             contract_c = round(contract_operating_a / capacity_ah, 2)
             required_c = max(required_c, contract_c) if required_c is not None else contract_c
+
+        if contract_c is not None and (load_c is None or contract_c > load_c):
+            load_source = f"from interface contract current ({contract_operating_a:g} A)"
+        elif active_load_watts > 0:
+            load_source = f"from {active_load_watts:.0f} W load"
+        elif contract_operating_a:
+            load_source = f"from interface contract current ({contract_operating_a:g} A)"
+        else:
+            load_source = "from load current"
 
         c_rate_flagged = False
         if required_c is not None:
@@ -1207,8 +1282,8 @@ def _evaluate_battery_packs(project: PhysicalProject) -> tuple[list[dict[str, An
                             "severity": "ERROR",
                             "component": item.item,
                             "message": (
-                                f"Required continuous discharge ({required_c:.2f}C from "
-                                f"{active_load_watts:.0f} W load) exceeds the stated cell rating "
+                                f"Required continuous discharge ({required_c:.2f}C {load_source}) "
+                                f"exceeds the stated cell rating "
                                 f"({declared_c:g}C continuous); use higher-rate cells, more parallel "
                                 "cells, or reduce peak load."
                             ),
@@ -1236,7 +1311,7 @@ def _evaluate_battery_packs(project: PhysicalProject) -> tuple[list[dict[str, An
                         "severity": "ERROR",
                         "component": item.item,
                         "message": (
-                            f"Required continuous discharge ({required_c:.2f}C from {active_load_watts:.0f} W load) "
+                            f"Required continuous discharge ({required_c:.2f}C {load_source}) "
                             f"exceeds the conservative safe continuous rating ({default_hard_c:g}C) for this "
                             "chemistry with no higher cell rating stated; specify rated cells and verify the datasheet."
                         ),
@@ -1250,7 +1325,7 @@ def _evaluate_battery_packs(project: PhysicalProject) -> tuple[list[dict[str, An
                         "severity": "WARNING",
                         "component": item.item,
                         "message": (
-                            f"Required continuous discharge ({required_c:.2f}C from {active_load_watts:.0f} W load) "
+                            f"Required continuous discharge ({required_c:.2f}C {load_source}) "
                             f"exceeds the conservative continuous guidance ({default_soft_c:g}C) for this chemistry "
                             "and no cell rating is stated; confirm the cell datasheet supports continuous discharge at this rate."
                         ),
