@@ -141,6 +141,65 @@ class TestPhysicsAndMaterials(unittest.TestCase):
             self.assertIn("mcmaster.com", build_supplier_url("Gasket", "EPDM", "McMaster-Carr"))
             self.assertIn("sendcutsend.com", build_supplier_url("Frame", "1mm", "SendCutSend"))
 
+    def test_injection_molding_dfm_only_applies_to_mass_production(self) -> None:
+        molding_checks = (
+            "injection_molding_wall_thickness",
+            "injection_molding_draft_angle",
+            "injection_molding_tooling_amortization",
+        )
+
+        # Personal and small-batch builds are exempt even with out-of-window walls and no notes.
+        for goal in ("personal", "small_batch"):
+            proj = make_synthetic_complete_project()
+            proj.build_goal = goal
+            proj.enclosure = EnclosureDimensions(
+                width_mm=200.0, depth_mm=350.0, height_mm=360.0, wall_mm=0.9, notes=""
+            )
+            checks = {i["check"] for i in run_physical_sanity_checks(proj)["issues"]}
+            for name in molding_checks:
+                self.assertNotIn(name, checks)
+
+        # Mass production flags thin walls plus missing draft and tooling-amortization notes.
+        proj = make_synthetic_complete_project()
+        proj.build_goal = "mass_production"
+        proj.enclosure = EnclosureDimensions(
+            width_mm=200.0, depth_mm=350.0, height_mm=360.0, wall_mm=0.9, notes="Glossy cosmetic shell."
+        )
+        checks = {i["check"] for i in run_physical_sanity_checks(proj)["issues"]}
+        for name in molding_checks:
+            self.assertIn(name, checks)
+
+        # Thick walls flag sink-mark/cycle-time risk while complete notes clear the note checks.
+        proj.enclosure = EnclosureDimensions(
+            width_mm=200.0,
+            depth_mm=350.0,
+            height_mm=360.0,
+            wall_mm=5.0,
+            notes="1.5 degree draft angles; tooling cost amortized over 25,000 units.",
+        )
+        molding = [
+            i
+            for i in run_physical_sanity_checks(proj)["issues"]
+            if i["check"].startswith("injection_molding")
+        ]
+        self.assertEqual([i["check"] for i in molding], ["injection_molding_wall_thickness"])
+        self.assertIn("sink", molding[0]["message"].lower())
+
+        # Wall thickness inside the molding window with explicit notes passes cleanly.
+        proj.enclosure = EnclosureDimensions(
+            width_mm=200.0,
+            depth_mm=350.0,
+            height_mm=360.0,
+            wall_mm=2.5,
+            notes="1.5 degree draft angles; tooling cost amortized over 25,000 units.",
+        )
+        molding = [
+            i
+            for i in run_physical_sanity_checks(proj)["issues"]
+            if i["check"].startswith("injection_molding")
+        ]
+        self.assertEqual(molding, [])
+
     def test_build_goal_modes_tailor_analysis_and_manual(self) -> None:
         from phyre.analysis import run_full_analysis
 

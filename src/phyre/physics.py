@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from .engineering import run_universal_engineering_checks
-from .models import PhysicalProject
+from .models import BuildGoal, PhysicalProject, normalize_build_goal
 
 # Patterns to extract dimensional, electrical, and hydraulic claims from specifications.
 _DIM_3D_RE = re.compile(r"(\d{2,4})\s*[xX×]\s*(\d{2,4})\s*[xX×]\s*(\d{2,4})\s*mm")
@@ -807,6 +807,74 @@ def check_interface_mating(project: PhysicalProject) -> list[dict[str, Any]]:
     return issues
 
 
+_MOLD_WALL_MIN_MM = 1.2
+_MOLD_WALL_MAX_MM = 4.5
+
+
+def check_injection_molding_dfm(project: PhysicalProject) -> list[dict[str, Any]]:
+    """Audit enclosure molding wall thickness, draft angle, and tooling amortization for mass production."""
+    if normalize_build_goal(project.build_goal) != BuildGoal.MASS_PRODUCTION.value:
+        return []
+
+    issues: list[dict[str, Any]] = []
+    wall_mm = project.enclosure.wall_mm
+
+    if wall_mm < _MOLD_WALL_MIN_MM:
+        issues.append(
+            {
+                "check": "injection_molding_wall_thickness",
+                "severity": "WARNING",
+                "component": "Enclosure",
+                "message": (
+                    f"Molded enclosure wall thickness ({wall_mm:.2f} mm) is below the typical "
+                    f"{_MOLD_WALL_MIN_MM:.1f} mm minimum for ABS/PC/PP; thin walls risk short shots "
+                    "and require higher injection pressure. Increase wall thickness or add ribs."
+                ),
+            }
+        )
+    elif wall_mm > _MOLD_WALL_MAX_MM:
+        issues.append(
+            {
+                "check": "injection_molding_wall_thickness",
+                "severity": "WARNING",
+                "component": "Enclosure",
+                "message": (
+                    f"Molded enclosure wall thickness ({wall_mm:.2f} mm) exceeds the typical "
+                    f"{_MOLD_WALL_MAX_MM:.1f} mm maximum for ABS/PC/PP; thick walls risk sink marks "
+                    "and long cycle times. Core out the wall or add ribs for stiffness."
+                ),
+            }
+        )
+
+    notes = project.enclosure.notes.lower()
+    if not any(k in notes for k in ("draft", "demold", "de-mold", "release angle")):
+        issues.append(
+            {
+                "check": "injection_molding_draft_angle",
+                "severity": "WARNING",
+                "component": "Enclosure",
+                "message": (
+                    "Mass-production enclosure omits a draft-angle note; specify a minimum "
+                    "1-2 degree draft on vertical molded walls for clean part release."
+                ),
+            }
+        )
+    if not any(k in notes for k in ("tooling", "amortiz", "amortis", "mold cost", "mould cost", "tool cost")):
+        issues.append(
+            {
+                "check": "injection_molding_tooling_amortization",
+                "severity": "WARNING",
+                "component": "Enclosure",
+                "message": (
+                    "Mass-production enclosure omits a tooling-amortization note; record the mold "
+                    "cost and expected unit volume so tooling cost per part is tracked."
+                ),
+            }
+        )
+
+    return issues
+
+
 def run_physical_sanity_checks(project: PhysicalProject) -> dict[str, Any]:
     """Run all automated physical reality, interface-mating, and universal engineering-law checks."""
     universal = run_universal_engineering_checks(project)
@@ -814,6 +882,7 @@ def run_physical_sanity_checks(project: PhysicalProject) -> dict[str, Any]:
         check_geometry_fit(project)
         + check_airflow_and_power(project)
         + check_interface_mating(project)
+        + check_injection_molding_dfm(project)
         + universal["issues"]
     )
     errors = [i for i in issues if i["severity"] == "ERROR"]
