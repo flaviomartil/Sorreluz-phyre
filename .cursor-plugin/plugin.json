@@ -1,6 +1,6 @@
 {
   "name": "phyre",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "Zero-dependency 7-stage Physical Reverse Engineering, First-Principles, Constraint Audit, Patent FTO, BOM & CAD MCP toolkit.",
   "license": "MIT",
   "repository": "https://github.com/Sorreluz/phyre",

@@ -2,6 +2,16 @@
 
 All notable changes to PhyRE are documented in this file.
 
+## [0.5.0] - 2026-12-12
+### Added
+- Automatic 3D pairwise rigid-body collision detection (`evaluate_primitive_collisions`) across `geometry_primitives` (including tilted boxes/cylinders, radial clearance for parallel cylinders, and boolean same-part custom union awareness).
+- Expanded universal engineering and science kernel (`engineering.py`) covering **19 domain-independent laws**: electrical/thermal equilibrium, rotational mechanics, 3D packing & RSS tolerances, 3D rigid-body collisions, static tipping stability, plate bending & shaft torsional shear, fluid pressure/velocity/burst margins, electrical transients & battery C-rate, vibration resonance isolation, assembly bend radius & wall thickness, galvanic corrosion & polymer heat ceilings, ICD contracts, FMEA/DFMA, acoustics & speed-derating noise, ergonomics & ISO 13732-1 burn/lift/pinch safety, microbiology/biofilm & potable chemistry, Arrhenius thermal-aging reliability, control fail-safe states & heater thermal-runaway protection, and electrical mains isolation / EMC sensor decoupling.
+- Two-part Page 1 **"How these machines work & our approach"** explainer in the visual Build Manual (`web_ui.py`), introducing an optional `category_primer` field (plus automatic fallback synthesis), numbered anatomy chain, commercial weak spots, plain-English overview, power & operating-stage cards, and clickable building-block cards.
+- Automatic free-port fallback (`_bind_dashboard_server`) and immediate stdout flushing in `phyre ui`, plus live in-app browser handoff instructions in `phyre_compile_dossier` and `SKILL.md`.
+- Native Antigravity plugin bundle (`plugins/phyre/`) and project-level OpenAI Codex / ChatGPT Desktop configuration (`.codex/config.toml`).
+- Multi-agent auto-setup in `phyre setup --apply` covering Antigravity, OpenAI ChatGPT / Codex (`~/.codex/config.toml` + `--client chatgpt` alias), Claude Code, Cursor, and Windsurf — writing configs with `.bak` backups, installing global `SKILL.md`, and linking `~/.local/bin/phyre`.
+- Zero-restart terminal fallback in `SKILL.md` so any coding agent can immediately invoke the real PhyRE Python engine right after install without waiting for an app restart or MCP refresh.
+
 ## [0.4.2] - 2026-12-12
 ### Fixed
 - Preserved the active virtual environment `bin/` directory (`Path(sys.executable).parent`) when `phyre setup --apply` symlinks `phyre` and `phyre-hw` into `~/.local/bin/`, so installs inside Python virtual environments work reliably on `$PATH`.

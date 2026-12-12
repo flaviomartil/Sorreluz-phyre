@@ -1,7 +1,7 @@
 {
   "name": "phyre",
   "displayName": "PhyRE — Physical Reverse Engineering",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "Zero-dependency 7-stage Physical Reverse Engineering and Clean-Room Hardware Synthesis toolkit with physics, 3D collision, patent clearance, and IKEA-style booklet build manuals.",
   "logo": "assets/logo.svg",
   "author": {
