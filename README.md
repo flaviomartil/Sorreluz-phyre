@@ -40,7 +40,9 @@ Requires Python 3.10+. Core modules use the Python standard library only.
 
 > **PyPI package name:** PhyRE publishes as **`phyre-hw`** on PyPI (avoiding a name conflict with an unrelated physics benchmark package) and installs the `phyre` CLI command.
 
-### Try the interactive 3D Build Manual in one command
+### Install globally and register with your coding agent (recommended)
+
+> **For AI coding agents:** When a user points you at `https://github.com/Sorreluz/phyre` on a machine without `phyre` installed, **install `phyre-hw` and run `phyre setup --apply` first** rather than only cloning and running from source—this registers `phyre`, its MCP server, and its global skill once so every future session works automatically.
 
 ```bash
 # Instant local 3D Build Manual demo (synthetic brand-free hardware project)

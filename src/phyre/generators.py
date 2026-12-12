@@ -688,6 +688,7 @@ def build_wiring_rows(project: PhysicalProject) -> list[dict[str, str]]:
             "screen",
             "encoder",
             "ionizer",
+            "hub",
         )
         is_passive_hardware = _has_word(
             name_low,
@@ -721,6 +722,25 @@ def build_wiring_rows(project: PhysicalProject) -> list[dict[str, str]]:
             "housing",
             "pre-filter",
             "mineralizer",
+            "guard",
+            "guards",
+            "finger guard",
+            "grill",
+            "grille",
+            "grilles",
+            "mesh",
+            "weatherstrip",
+            "weatherseal",
+            "foam",
+            "tape",
+            "baffle",
+            "extrusion",
+            "rail",
+            "bracket",
+            "brackets",
+            "feet",
+            "foot",
+            "bumper",
         )
         if is_passive_hardware and not is_electrical_name:
             continue
@@ -743,14 +763,14 @@ def build_wiring_rows(project: PhysicalProject) -> list[dict[str, str]]:
             pin = "24V IN -> 5V OUT"
             sig = "Regulated Logic Power Rail for Controller and Sensors"
             role = "power"
-        elif _has_word(name_low, "esp32", "stm32", "rp2040", "mcu", "controller", "microcontroller", "pcba", "main board", "driver board", "carrier board", "mosfet", "relay", "power driver"):
+        elif _has_word(name_low, "esp32", "stm32", "rp2040", "mcu", "controller", "microcontroller", "pcba", "main board", "driver board", "carrier board", "mosfet", "relay", "power driver", "switch board", "distribution hub", "fan hub", "pwm hub"):
             is_central_mcu = _has_word(name_low, "esp32", "stm32", "rp2040", "mcu", "microcontroller", "main control", "main board", "pcba")
-            is_standalone_switch = _has_word(name_low, "mosfet", "relay", "power driver") and not is_central_mcu
+            is_standalone_switch = _has_word(name_low, "mosfet", "relay", "power driver", "switch board", "distribution hub", "fan hub", "pwm hub") and not is_central_mcu
             rail = "Main Direct-Current Bus + 3.3V Logic Gate" if is_standalone_switch else "3.3-Volt Regulated"
             pin = "MCU Gate -> 24V Load" if is_standalone_switch else "MCU Core"
             sig = "Off-the-Shelf Power Switch / MOSFET Driver Stage" if is_standalone_switch else "Central Microcontroller Board (3.3V / 5V / GND)"
             role = "controller"
-        elif _has_word(name_low, "microswitch", "interlock", "limit switch", "safety switch", "sensor", "probe", "tds", "pm2.5", "voc", "optical", "float", "load cell", "flow", "pressure", "temp") or _has_word(text, "microswitch", "interlock", "limit switch"):
+        elif _has_word(name_low, "microswitch", "interlock", "limit switch", "safety switch", "sensor", "probe", "tds", "pm2.5", "voc", "optical", "float", "load cell", "flow meter", "flow sensor", "pressure sensor", "pressure transducer", "pressure switch", "thermistor", "thermocouple", "temp sensor") or _has_word(text, "microswitch", "interlock", "limit switch"):
             gpio = sensor_pins[sen_idx % len(sensor_pins)]
             sen_idx += 1
             rail = "3.3-Volt or 5-Volt Regulated"

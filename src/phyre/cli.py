@@ -465,6 +465,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_mat = sub.add_parser("materials", help="List built-in commodity raw-material reference costs (USD/kg)")
     p_mat.add_argument("query", nargs="?", default="", help="Optional filter (e.g., aluminum, carbon, polymer)")
+    p_mat.add_argument("--all", action="store_true", help="List all built-in commodity materials")
     p_mat.add_argument("--json", action="store_true")
     p_mat.set_defaults(func=_cmd_materials)
 

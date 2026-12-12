@@ -587,6 +587,56 @@ class TestPhysicsAndMaterials(unittest.TestCase):
         self.assertTrue(res_ok["passed"], res_ok["issues"])
         self.assertEqual(res_ok["warning_count"], 0, res_ok["issues"])
 
+    def test_fan_array_3d_box_hub_power_wiring_classifiers_and_materials_all(self) -> None:
+        from phyre.cli import main as cli_main
+        from phyre.generators import build_wiring_rows
+
+        proj = make_synthetic_complete_project()
+        proj.category = "residential room air cleaner"
+        proj.enclosure = EnclosureDimensions(width_mm=430.0, depth_mm=430.0, height_mm=440.0, wall_mm=3.0)
+        proj.bom = [
+            BOMItem("Power", "External 12V 60W Desktop Power Adapter", "12V DC, 5.0A (60W), UL Class II, 5.5x2.1mm barrel plug", 1, 20.0, 6.0, part_code="P01"),
+            BOMItem("Power", "Barrel Jack to Screw Terminal Adapter", "5.5x2.1mm barrel jack receptacle, 12V DC 5.0A", 1, 2.0, 0.5, part_code="P02"),
+            BOMItem("Power", "12V-to-5V Step-Down Buck Regulator", "5V DC 1.0A regulated logic output", 1, 10.0, 2.5, part_code="P03"),
+            BOMItem("Electronics", "ESP32-S3-N8R8 Microcontroller Board", "ESP32-S3-N8R8 silicon, 5V input, 3.3V logic", 1, 15.0, 4.0, part_code="P04"),
+            BOMItem("Electronics", "8-Channel 12V PWM Distribution Hub & Switch Board", "12V DC power bus up to 54W (4.5A) with polyfuse protection", 1, 25.0, 5.0, part_code="P05"),
+            BOMItem("Air Mover", "140mm High-Static-Pressure PWM Axial Fan", "4x 140mm array (140x140x27mm each), 12V DC, 0.35A (4.2W), 95 CFM, 38 dBA", 4, 16.0, 6.0, part_code="P06"),
+            BOMItem("Safety", "140mm Metal Wire Finger Guard", "140x140x6mm welded steel wire finger guard", 4, 8.0, 2.0, part_code="P07"),
+            BOMItem("Filtration", "Pleated Filter Panel", "394x394x44mm filter panel (414x414x3mm frame bay)", 2, 17.0, 5.0, part_code="P08"),
+        ]
+        proj.firmware_state_machine = ["IDLE: fans off", "RUN: closed-loop PWM", "FAULT_LOCKOUT: kill fans"]
+
+        # 1. 3D box strings (140x140x27mm, 414x414x3mm) must NOT trigger fake fan_array_fit counts,
+        #    and the 54W pass-through distribution hub must NOT double-count as active load watts.
+        res = run_physical_sanity_checks(proj)
+        self.assertTrue(res["passed"], res["issues"])
+        checks = {i["check"] for i in res["issues"]}
+        self.assertNotIn("fan_array_fit", checks)
+        self.assertNotIn("power_budget", checks)
+        self.assertNotIn("ohm_current_budget", checks)
+        self.assertNotIn("connector_ampacity_exceeded", checks)
+        et = res["universal_engineering"]["electrical_and_thermal"]
+        self.assertLess(et["estimated_load_watts"], 30.0)
+
+        # 2. Wiring classifier: High-Static-Pressure Fan -> actuator (not sensor),
+        #    Distribution Hub & Switch Board -> controller/switch stage (not Check Part Sheet),
+        #    Metal Wire Finger Guard -> skipped as passive hardware.
+        rows = build_wiring_rows(proj)
+        by_name = {r["component"]: r for r in rows}
+        self.assertEqual(by_name["140mm High-Static-Pressure PWM Axial Fan"]["role"], "actuator")
+        self.assertEqual(by_name["8-Channel 12V PWM Distribution Hub & Switch Board"]["role"], "controller")
+        self.assertNotEqual(by_name["8-Channel 12V PWM Distribution Hub & Switch Board"]["pin"], "TBD")
+        self.assertNotIn("140mm Metal Wire Finger Guard", by_name)
+
+        # 3. `phyre materials --all` CLI flag succeeds cleanly
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main(["materials", "--all"])
+        self.assertEqual(rc, 0)
+        self.assertIn("aluminum", buf.getvalue().lower())
+
 
 if __name__ == "__main__":
     unittest.main()

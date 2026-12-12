@@ -142,7 +142,10 @@ def evaluate_electrical_and_thermal(project: PhysicalProject) -> tuple[list[dict
                 psu_amps = max(psu_amps, max(amps))
             if any(k in low for k in ("barrel", "2.1x5.5", "5.5x2.1", "5.5x2.5", "-p1j")):
                 psu_uses_barrel = True
-        elif any(k in name_low for k in ("pump", "solenoid", "valve", "fan", "fans", "heater", "motor", "uv")):
+        elif any(k in name_low for k in ("pump", "solenoid", "valve", "fan", "fans", "heater", "motor", "uv")) and not any(
+            k in name_low
+            for k in ("hub", "switch board", "driver board", "power driver", "distribution", "mosfet", "relay", "buck", "step-down", "regulator", "guard", "grill", "grille", "bracket", "mount")
+        ):
             watts = [float(m.group(1) or m.group(2)) for m in _WATT_RE.finditer(text)]
             if watts:
                 active_load_watts += max(watts) * max(item.proto_qty, 1)

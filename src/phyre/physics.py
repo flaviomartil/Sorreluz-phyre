@@ -10,7 +10,12 @@ from .models import PhysicalProject
 
 # Patterns to extract dimensional, electrical, and hydraulic claims from specifications.
 _DIM_3D_RE = re.compile(r"(\d{2,4})\s*[xX×]\s*(\d{2,4})\s*[xX×]\s*(\d{2,4})\s*mm")
-_FAN_ARRAY_RE = re.compile(r"(\d+)\s*[xX×]\s*(\d{2,3})\s*mm\b")
+_FAN_ARRAY_RE = re.compile(r"(?<![\dxX×])\b(\d{1,2})\s*[xX×]\s*(\d{2,3})\s*mm\b")
+_PASSTHROUGH_OR_PASSIVE_HINTS = (
+    "hub", "switch board", "driver board", "power driver", "distribution",
+    "mosfet", "relay", "buck", "step-down", "regulator", "guard", "grill",
+    "grille", "bracket", "mount",
+)
 _WATT_RE = re.compile(r"\((\d{1,4}(?:\.\d+)?)\s*W\)|\b(\d{1,4}(?:\.\d+)?)\s*W\b")
 _CFM_RE = re.compile(r"(?:>=|≥)?\s*(\d{2,4})\s*CFM", re.IGNORECASE)
 _LITER_RE = re.compile(r"(\d+(?:\.\d+)?)\s*L\b")
@@ -126,10 +131,12 @@ def check_geometry_fit(project: PhysicalProject) -> list[dict[str, Any]]:
                     )
 
         # 2. Check parallel fan arrays (e.g., 6x 140mm fans -> 2x3 = 280x420mm footprint)
-        for m in _FAN_ARRAY_RE.finditer(text):
+        # Strip 3D LxWxH mm boxes first so "140x140x27mm" or "380x394x44mm" never parses as 140 or 380 fans.
+        fan_search_text = _DIM_3D_RE.sub(" ", text)
+        for m in _FAN_ARRAY_RE.finditer(fan_search_text):
             count = int(m.group(1))
             dia = float(m.group(2))
-            if "fan" in text.lower() and count >= 2:
+            if "fan" in text.lower() and 2 <= count <= 24 and 40.0 <= dia <= 300.0:
                 # Best rectangular grid for count fans (e.g., 6 -> 2x3, 4 -> 2x2, 2 -> 1x2)
                 rows = 1
                 for r in range(1, int(count**0.5) + 1):
@@ -187,8 +194,10 @@ def check_airflow_and_power(project: PhysicalProject) -> list[dict[str, Any]]:
                 val = float(wm.group(1) or wm.group(2))
                 psu_watts = max(psu_watts, val)
         else:
-            # Sum declared load wattage of active powered components (pumps, valves, fans, heaters, UV)
-            if any(k in lower for k in ("pump", "solenoid", "valve", "fan", "heater", "motor", "uv")):
+            # Sum declared load wattage of active powered components (skip pass-through hubs/drivers/guards)
+            name_low = item.item.lower()
+            is_passthrough = any(k in name_low for k in _PASSTHROUGH_OR_PASSIVE_HINTS)
+            if not is_passthrough and any(k in lower for k in ("pump", "solenoid", "valve", "fan", "heater", "motor", "uv")):
                 watts = [float(wm.group(1) or wm.group(2)) for wm in _WATT_RE.finditer(text)]
                 if watts:
                     active_load_watts += max(watts) * max(item.proto_qty, 1)
