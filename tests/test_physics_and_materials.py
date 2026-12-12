@@ -12,7 +12,7 @@ from phyre.generators import compile_project_artifacts
 from phyre.materials import lookup_material
 from phyre.mcp_server import dispatch_tool
 from phyre.models import BOMItem, EnclosureDimensions, ValidationTest
-from phyre.physics import run_physical_sanity_checks
+from phyre.physics import check_battery_pack, run_physical_sanity_checks
 from phyre.pipeline import init_workspace, load_project, save_project
 from phyre.web_ui import build_supplier_url, discover_visual_assets, render_dashboard_html
 
@@ -709,6 +709,137 @@ class TestPhysicsAndMaterials(unittest.TestCase):
             rc = cli_main(["materials", "--all"])
         self.assertEqual(rc, 0)
         self.assertIn("aluminum", buf.getvalue().lower())
+    def test_battery_pack_energy_density_c_rate_and_protection(self) -> None:
+        from phyre.models import FMEAItem, InterfaceContract
+
+        def battery_project(pack_spec, motor_spec, pack_item="Li-ion Battery Pack 4S", contracts=None, fmea=None):
+            proj = make_synthetic_complete_project()
+            proj.category = "cordless power tool"
+            proj.enclosure = EnclosureDimensions(width_mm=300.0, depth_mm=250.0, height_mm=250.0, wall_mm=2.0)
+            proj.bom = [
+                BOMItem("Power", pack_item, pack_spec, 1, 85.0, 32.0, part_code="P01", part_number="SYN-BAT-1", order_url="https://example.com/products/battery-pack-1"),
+                BOMItem("Drivetrain", "Brushless Motor", motor_spec, 1, 60.0, 22.0, part_code="P02", part_number="SYN-MTR-1", order_url="https://example.com/products/motor-1"),
+            ]
+            proj.interface_contracts = contracts or []
+            proj.fmea_items = fmea or []
+            return proj
+
+        def battery_issues(proj, check_name):
+            return [i for i in check_battery_pack(proj) if i["check"] == check_name]
+
+        # 1. Passing Li-ion pack: 197 Wh/kg, 423 Wh/L, required 0.71C vs 2C rating.
+        # BMS/thermal cutoff evidence lives only in the interface contract and FMEA safeguard.
+        passing = battery_project(
+            "14.8V nominal, 10Ah, 148Wh, 0.75 kg, 100x70x50mm pack, continuous discharge 2C (20A)",
+            "14.8V DC (100W) brushless motor",
+            contracts=[
+                InterfaceContract(
+                    interface_id="IF-BAT-1",
+                    domain="electrical_power",
+                    source_part="P01",
+                    target_part="P02",
+                    source_spec="14.8V DC pack with BMS and thermal cutoff protection",
+                    target_spec="14.8V DC motor input",
+                    max_rating=20.0,
+                    operating_value=6.8,
+                    unit="A",
+                    safety_factor_min=1.25,
+                )
+            ],
+            fmea=[
+                FMEAItem(
+                    failure_mode="Battery thermal runaway",
+                    effect="Pack overheating hazard",
+                    cause="Short circuit or overcharge",
+                    severity=9,
+                    occurrence=2,
+                    detection=3,
+                    hardware_safeguard="BMS thermal cutoff, cell fuse, and NTC thermistor monitoring",
+                    verification_test="Thermal cutoff bench test",
+                )
+            ],
+        )
+        res_ok = run_physical_sanity_checks(passing)
+        self.assertTrue(res_ok["passed"], res_ok["issues"])
+        self.assertEqual(res_ok["warning_count"], 0, res_ok["issues"])
+        self.assertEqual(len(res_ok["battery_pack"]), 1)
+        pack = res_ok["battery_pack"][0]
+        self.assertEqual(pack["chemistry"], "li_ion")
+        self.assertAlmostEqual(pack["wh_per_kg"], 197.3, places=1)
+        self.assertAlmostEqual(pack["wh_per_l"], 422.9, places=1)
+        self.assertEqual(pack["declared_continuous_c"], 2.0)
+        self.assertAlmostEqual(pack["required_continuous_c"], 0.71, places=2)
+        self.assertTrue(pack["protection_present"])
+
+        # 2. Passing LiFePO4 pack with the discharge rating stated in amps (40A / 20Ah = 2C)
+        lfp_passing = battery_project(
+            "12.8V nominal, 20Ah, 256Wh, 1.9 kg, 150x100x80mm pack, continuous discharge current 40A, BMS protection board fitted",
+            "12.8V DC (128W) brushless motor",
+            pack_item="LiFePO4 Battery Pack",
+        )
+        res_lfp = run_physical_sanity_checks(lfp_passing)
+        self.assertTrue(res_lfp["passed"], res_lfp["issues"])
+        self.assertEqual(res_lfp["battery_pack"][0]["chemistry"], "lifepo4")
+        self.assertEqual(res_lfp["battery_pack"][0]["declared_continuous_c"], 2.0)
+        self.assertAlmostEqual(res_lfp["battery_pack"][0]["wh_per_kg"], 134.7, places=1)
+
+        # 3. Failing energy density: computed 370 Wh/kg and 846 Wh/L exceed pack ceilings (ERROR)
+        dense = battery_project(
+            "14.8V, 20Ah, 296Wh, 0.8 kg, 100x70x50mm pack, continuous discharge 1C, BMS protection board fitted",
+            "14.8V DC (50W) brushless motor",
+        )
+        density_issues = battery_issues(dense, "battery_energy_density_exceeded")
+        self.assertEqual(len(density_issues), 1)
+        self.assertEqual(density_issues[0]["severity"], "ERROR")
+        self.assertIn("370 Wh/kg", density_issues[0]["message"])
+        self.assertFalse(run_physical_sanity_checks(dense)["passed"])
+
+        # Explicit density claim on a LiFePO4 pack is caught the same way
+        lfp_dense = battery_project(
+            "12.8V nominal, 10Ah, claimed 300 Wh/kg, continuous discharge 2C, BMS protection board fitted",
+            "12.8V DC (50W) brushless motor",
+            pack_item="LiFePO4 Battery Pack",
+        )
+        lfp_density = battery_issues(lfp_dense, "battery_energy_density_exceeded")
+        self.assertEqual(len(lfp_density), 1)
+        self.assertEqual(lfp_density[0]["severity"], "ERROR")
+
+        # 4. Failing C-rate: 200W load needs 6.93C from a pack rated 1C continuous (ERROR)
+        overrated_load = battery_project(
+            "14.8V, 2Ah, 29.6Wh, 0.18 kg, 60x50x20mm pack, continuous discharge 1C, BMS protection board fitted",
+            "14.8V DC (200W) brushless motor",
+        )
+        c_rate_issues = battery_issues(overrated_load, "battery_c_rate_exceeded")
+        self.assertEqual(len(c_rate_issues), 1)
+        self.assertEqual(c_rate_issues[0]["severity"], "ERROR")
+        self.assertFalse(run_physical_sanity_checks(overrated_load)["passed"])
+
+        # Same pack at 20W load needs 0.85C: above 80% of rating, so WARNING only
+        tight_load = battery_project(
+            "14.8V, 2Ah, 29.6Wh, 0.18 kg, 60x50x20mm pack, continuous discharge 1C, BMS protection board fitted",
+            "14.8V DC (20W) brushless motor",
+        )
+        tight_issues = battery_issues(tight_load, "battery_c_rate_exceeded")
+        self.assertEqual(len(tight_issues), 1)
+        self.assertEqual(tight_issues[0]["severity"], "WARNING")
+
+        # 5. Missing BMS/thermal cutoff evidence in BOM, contracts, and FMEA (ERROR)
+        unprotected = battery_project(
+            "14.8V nominal, 10Ah, 148Wh, 0.75 kg, 100x70x50mm pack, continuous discharge 2C (20A)",
+            "14.8V DC (100W) brushless motor",
+        )
+        protection_issues = battery_issues(unprotected, "battery_protection_missing")
+        self.assertEqual(len(protection_issues), 1)
+        self.assertEqual(protection_issues[0]["severity"], "ERROR")
+        self.assertFalse(run_physical_sanity_checks(unprotected)["passed"])
+
+        # 6. Non-lithium batteries are out of scope and must not be flagged
+        lead_acid = battery_project(
+            "12V, 20Ah, 240Wh, 0.5 kg lead-acid battery pack",
+            "12V DC (50W) brushless motor",
+            pack_item="Lead-Acid Battery Pack",
+        )
+        self.assertEqual(check_battery_pack(lead_acid), [])
 
 
 if __name__ == "__main__":

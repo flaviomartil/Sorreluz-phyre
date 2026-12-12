@@ -1,4 +1,4 @@
-"""Automated physical sanity checks: geometry fit, loaded airflow, power headroom, and landed cost."""
+"""Automated physical sanity checks: geometry fit, loaded airflow, power headroom, battery packs, and landed cost."""
 
 from __future__ import annotations
 
@@ -875,12 +875,450 @@ def check_injection_molding_dfm(project: PhysicalProject) -> list[dict[str, Any]
     return issues
 
 
+# --- Li-ion / LiFePO4 battery pack sanity check --------------------------------
+# Pack-level ceilings: realistic lithium packs stay below 250 Wh/kg and 600 Wh/L.
+# Claims above those values (stated explicitly or computed from Wh, mass, and
+# volume in the BOM specification) are not physically achievable at pack level.
+BATTERY_PACK_MAX_WH_PER_KG = 250.0
+BATTERY_PACK_MAX_WH_PER_L = 600.0
+_BATTERY_DENSITY_WARNING_FRACTION = 0.9
+
+_BATTERY_WH_PER_KG_RE = re.compile(r"(\d+(?:\.\d+)?)\s*Wh\s*/\s*kg\b", re.IGNORECASE)
+_BATTERY_WH_PER_L_RE = re.compile(r"(\d+(?:\.\d+)?)\s*Wh\s*/\s*(?:L|liters?|litres?)\b", re.IGNORECASE)
+_BATTERY_KWH_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*kWh\b", re.IGNORECASE)
+_BATTERY_WH_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*Wh\b", re.IGNORECASE)
+_BATTERY_MAH_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*mAh\b", re.IGNORECASE)
+_BATTERY_AH_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*Ah\b", re.IGNORECASE)
+_BATTERY_KG_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*kg\b", re.IGNORECASE)
+_BATTERY_G_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(?:g|grams?)\b", re.IGNORECASE)
+_BATTERY_ML_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*ml\b", re.IGNORECASE)
+_BATTERY_CM3_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(?:cm3|cm³|cc)\b", re.IGNORECASE)
+_BATTERY_SERIES_RE = re.compile(r"\b(\d{1,2})\s*S(?:\d{1,2}P)?\b", re.IGNORECASE)
+_BATTERY_C_RATE_RES = (
+    re.compile(r"continuous(?:\s+discharge|\s+current)?[^.;,]{0,25}?(\d+(?:\.\d+)?)\s*C\b", re.IGNORECASE),
+    re.compile(r"\b(\d+(?:\.\d+)?)\s*C\s*(?:continuous|discharge|drain|max(?:imum)?)\b", re.IGNORECASE),
+    re.compile(r"(?:discharge|drain)(?:\s+rate)?[^.;,]{0,25}?(\d+(?:\.\d+)?)\s*C\b", re.IGNORECASE),
+)
+_BATTERY_DISCHARGE_A_RES = (
+    re.compile(r"continuous\s+(?:discharge\s+)?(?:current\s*)?[:=]?\s*(\d+(?:\.\d+)?)\s*A\b", re.IGNORECASE),
+    re.compile(r"(?:max(?:imum)?|peak)\s+(?:discharge\s+)?(?:current\s*)?[:=]?\s*(\d+(?:\.\d+)?)\s*A\b", re.IGNORECASE),
+    re.compile(r"\b(\d+(?:\.\d+)?)\s*A\s*(?:continuous\s+)?discharge\b", re.IGNORECASE),
+    re.compile(r"discharge\s+(?:current|rate)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*A\b", re.IGNORECASE),
+)
+_BATTERY_LITHIUM_HINTS = (
+    "li-ion", "li ion", "lithium-ion", "lithium ion", "lifepo4", "li-fe-po4",
+    "lithium iron phosphate", "lithium phosphate", "iron phosphate",
+    "lipo", "li-po", "lithium polymer", "lithium-polymer",
+)
+_BATTERY_CELL_HINTS = ("18650", "21700", "26650", "32700", "14500", "18350", "18500", "10440")
+_BATTERY_NON_LITHIUM_HINTS = (
+    "lead-acid", "lead acid", "sealed acid", "agm battery", "nicd", "ni-cd",
+    "ni-mh", "nimh", "nickel-metal", "nickel metal", "nickel-cadmium",
+)
+_BATTERY_MANAGEMENT_HINTS = (
+    "battery management", "bms board", "bms module", "bms pcb",
+    "protection board", "pcm board",
+)
+_BATTERY_PROTECTION_TOKENS = (
+    "bms", "battery management", "protection circuit", "protection board",
+    "protection pcb", "pcm board", "protected cell", "overcharge protection",
+    "over-charge protection", "overdischarge protection", "over-discharge protection",
+    "thermal cutoff", "thermal cut-off", "temperature cutoff",
+    "overtemperature protection", "over-temperature protection",
+    "ntc thermistor", "thermal fuse",
+)
+
+
+def _battery_chemistry(text_low: str) -> str | None:
+    """Classify a BOM line as a lifepo4 pack, a li_ion pack, or not a lithium battery."""
+    has_lithium = any(h in text_low for h in _BATTERY_LITHIUM_HINTS) or any(
+        h in text_low for h in _BATTERY_CELL_HINTS
+    )
+    if not has_lithium and any(h in text_low for h in _BATTERY_NON_LITHIUM_HINTS):
+        return None
+    if any(h in text_low for h in ("lifepo4", "li-fe-po4", "lithium iron phosphate", "iron phosphate", "lithium phosphate")):
+        return "lifepo4"
+    if has_lithium:
+        return "li_ion"
+    if "battery" in text_low:
+        return "li_ion"
+    return None
+
+
+def _battery_protection_present(project: PhysicalProject) -> bool:
+    """Return True when a BMS, protection circuit, or thermal cutoff is documented anywhere
+    in the BOM, interface contracts, FMEA items, firmware states, or validation tests."""
+    bom_blob = " ".join(
+        f"{b.subsystem} {b.item} {b.specification} {b.part_number} {b.notes}" for b in project.bom
+    ).lower()
+    contract_blob = " ".join(
+        f"{c.interface_id} {c.domain} {c.source_part} {c.target_part} "
+        f"{c.source_spec} {c.target_spec} {c.notes}"
+        for c in project.interface_contracts
+    ).lower()
+    fmea_blob = " ".join(
+        f"{f.failure_mode} {f.effect} {f.cause} {f.hardware_safeguard} {f.verification_test}"
+        for f in project.fmea_items
+    ).lower()
+    firmware_blob = " ".join(project.firmware_state_machine).lower()
+    test_blob = " ".join(
+        f"{t.name} {t.target_unknown} {t.test_method} {t.pass_criteria}" for t in project.validation_tests
+    ).lower()
+    blob = "\n".join([bom_blob, contract_blob, fmea_blob, firmware_blob, test_blob])
+    return any(token in blob for token in _BATTERY_PROTECTION_TOKENS)
+
+
+def _battery_energy_wh(text: str) -> float | None:
+    """Extract pack energy in Wh, ignoring Wh/kg and Wh/L density claims."""
+    kwh_m = _BATTERY_KWH_RE.search(text)
+    if kwh_m:
+        return round(float(kwh_m.group(1)) * 1000.0, 2)
+    cleaned = _BATTERY_WH_PER_KG_RE.sub(" ", text)
+    cleaned = _BATTERY_WH_PER_L_RE.sub(" ", cleaned)
+    wh_m = _BATTERY_WH_RE.search(cleaned)
+    return round(float(wh_m.group(1)), 2) if wh_m else None
+
+
+def _battery_capacity_ah(text: str, energy_wh: float | None, voltage_v: float | None) -> float | None:
+    """Extract cell/pack capacity in Ah from mAh/Ah text, falling back to Wh / V."""
+    mah_m = _BATTERY_MAH_RE.search(text)
+    if mah_m:
+        return round(float(mah_m.group(1)) / 1000.0, 3)
+    ah_m = _BATTERY_AH_RE.search(_BATTERY_MAH_RE.sub(" ", text))
+    if ah_m:
+        return round(float(ah_m.group(1)), 3)
+    if energy_wh and voltage_v:
+        return round(energy_wh / voltage_v, 3)
+    return None
+
+
+def _battery_mass_kg(text: str) -> float | None:
+    """Extract pack mass in kg (largest stated value is the pack-level mass)."""
+    kg_vals = [float(m.group(1)) for m in _BATTERY_KG_RE.finditer(text)]
+    if kg_vals:
+        return round(max(kg_vals), 3)
+    g_vals = [float(m.group(1)) / 1000.0 for m in _BATTERY_G_RE.finditer(text) if float(m.group(1)) >= 5.0]
+    return round(max(g_vals), 3) if g_vals else None
+
+
+def _battery_volume_l(text: str) -> float | None:
+    """Extract pack volume in liters from stated dimensions or an explicit volume."""
+    dim_m = _DIM_3D_RE.search(text)
+    if dim_m:
+        vol_mm3 = float(dim_m.group(1)) * float(dim_m.group(2)) * float(dim_m.group(3))
+        return round(vol_mm3 / 1_000_000.0, 4)
+    cleaned = _BATTERY_WH_PER_L_RE.sub(" ", text)
+    liter_m = _LITER_RE.search(cleaned)
+    if liter_m:
+        return round(float(liter_m.group(1)), 4)
+    ml_m = _BATTERY_ML_RE.search(text)
+    if ml_m:
+        return round(float(ml_m.group(1)) / 1000.0, 4)
+    cm3_m = _BATTERY_CM3_RE.search(text)
+    if cm3_m:
+        return round(float(cm3_m.group(1)) / 1000.0, 4)
+    return None
+
+
+def _battery_declared_c_rate(text: str) -> float | None:
+    """Extract a stated continuous discharge C-rate, preferring 'continuous' phrasing."""
+    for pattern in _BATTERY_C_RATE_RES:
+        m = pattern.search(text)
+        if m:
+            return round(float(m.group(1)), 2)
+    return None
+
+
+def _battery_discharge_current_a(text: str) -> float | None:
+    """Extract a stated continuous/maximum discharge current in amps."""
+    for pattern in _BATTERY_DISCHARGE_A_RES:
+        m = pattern.search(text)
+        if m:
+            return round(float(m.group(1)), 2)
+    return None
+
+
+def _battery_contract_currents(project: PhysicalProject, item: Any) -> tuple[float, float]:
+    """Return (operating A, rating A) from interface contracts tied to this battery item."""
+    item_low = item.item.lower()
+    code = (item.part_code or "").strip().lower()
+    required_a = 0.0
+    rating_a = 0.0
+    for contract in project.interface_contracts:
+        if contract.unit.strip().lower() not in ("a", "amp", "amps", "ampere", "amperes"):
+            continue
+        blob = (
+            f"{contract.source_part} {contract.target_part} "
+            f"{contract.source_spec} {contract.target_spec} {contract.notes}"
+        ).lower()
+        matched = (bool(code) and code in blob) or item_low in blob or "batter" in blob or "bms" in blob
+        if not matched:
+            continue
+        required_a = max(required_a, float(contract.operating_value or 0.0))
+        rating_a = max(rating_a, float(contract.max_rating or 0.0))
+    return required_a, rating_a
+
+
+def _evaluate_battery_packs(project: PhysicalProject) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Check each detected Li-ion/LiFePO4 BOM line for pack energy density, C-rate, and protection."""
+    issues: list[dict[str, Any]] = []
+    packs: list[dict[str, Any]] = []
+
+    pack_items: list[tuple[Any, str]] = []
+    for item in project.bom:
+        text_low = f"{item.subsystem} {item.item} {item.specification} {item.notes}".lower()
+        chemistry = _battery_chemistry(text_low)
+        if chemistry is None:
+            continue
+        has_capacity_hint = bool(
+            _BATTERY_MAH_RE.search(text_low)
+            or _BATTERY_AH_RE.search(text_low)
+            or _BATTERY_WH_RE.search(text_low)
+            or any(h in text_low for h in _BATTERY_CELL_HINTS)
+        )
+        # A standalone BMS/protection board is protection evidence, not a cell pack.
+        if any(h in text_low for h in _BATTERY_MANAGEMENT_HINTS) and not has_capacity_hint:
+            continue
+        pack_items.append((item, chemistry))
+
+    if not pack_items:
+        return issues, packs
+
+    pack_ids = {id(item) for item, _ in pack_items}
+    active_load_watts = 0.0
+    for item in project.bom:
+        if id(item) in pack_ids:
+            continue
+        low = f"{item.item} {item.specification}".lower()
+        if any(k in low for k in ("power supply", "adapter", "psu", "power brick", "desktop supply", "charger")):
+            continue
+        if any(k in low for k in ("pump", "solenoid", "valve", "fan", "heater", "motor", "uv", "actuator", "esc", "driver")):
+            watts = [float(m.group(1) or m.group(2)) for m in _WATT_RE.finditer(f"{item.item} {item.specification}")]
+            if watts:
+                active_load_watts += max(watts) * max(item.proto_qty, 1)
+    if active_load_watts > 0:
+        active_load_watts += 5.0
+
+    protection_present = _battery_protection_present(project)
+    warn_wh_per_kg = BATTERY_PACK_MAX_WH_PER_KG * _BATTERY_DENSITY_WARNING_FRACTION
+    warn_wh_per_l = BATTERY_PACK_MAX_WH_PER_L * _BATTERY_DENSITY_WARNING_FRACTION
+
+    for item, chemistry in pack_items:
+        text = f"{item.item} {item.specification} {item.notes}"
+        points, ranges, _is_ac = _extract_voltages(text)
+        voltage_v: float | None = round(points[0], 2) if points else None
+        if voltage_v is None and ranges:
+            voltage_v = round((ranges[0][0] + ranges[0][1]) / 2.0, 2)
+        if voltage_v is None:
+            series_m = _BATTERY_SERIES_RE.search(text)
+            if series_m:
+                voltage_v = round(int(series_m.group(1)) * (3.2 if chemistry == "lifepo4" else 3.7), 2)
+
+        energy_wh = _battery_energy_wh(text)
+        if energy_wh is None and voltage_v:
+            mah_m = _BATTERY_MAH_RE.search(text)
+            ah_m = _BATTERY_AH_RE.search(_BATTERY_MAH_RE.sub(" ", text))
+            if mah_m:
+                energy_wh = round(voltage_v * float(mah_m.group(1)) / 1000.0, 2)
+            elif ah_m:
+                energy_wh = round(voltage_v * float(ah_m.group(1)), 2)
+        capacity_ah = _battery_capacity_ah(text, energy_wh, voltage_v)
+        mass_kg = _battery_mass_kg(text)
+        volume_l = _battery_volume_l(text)
+
+        explicit_wh_per_kg = [float(m.group(1)) for m in _BATTERY_WH_PER_KG_RE.finditer(text)]
+        explicit_wh_per_l = [float(m.group(1)) for m in _BATTERY_WH_PER_L_RE.finditer(text)]
+        computed_wh_per_kg = round(energy_wh / mass_kg, 1) if energy_wh and mass_kg else None
+        computed_wh_per_l = round(energy_wh / volume_l, 1) if energy_wh and volume_l else None
+        wh_per_kg_candidates = explicit_wh_per_kg + ([computed_wh_per_kg] if computed_wh_per_kg else [])
+        wh_per_l_candidates = explicit_wh_per_l + ([computed_wh_per_l] if computed_wh_per_l else [])
+        wh_per_kg = round(max(wh_per_kg_candidates), 1) if wh_per_kg_candidates else None
+        wh_per_l = round(max(wh_per_l_candidates), 1) if wh_per_l_candidates else None
+
+        # 1. Pack-level energy density ceiling (explicit claim or computed from Wh/mass/volume)
+        exceeded: list[str] = []
+        near_ceiling: list[str] = []
+        if wh_per_kg is not None:
+            if wh_per_kg > BATTERY_PACK_MAX_WH_PER_KG:
+                exceeded.append(f"{wh_per_kg:.0f} Wh/kg")
+            elif wh_per_kg > warn_wh_per_kg:
+                near_ceiling.append(f"{wh_per_kg:.0f} Wh/kg")
+        if wh_per_l is not None:
+            if wh_per_l > BATTERY_PACK_MAX_WH_PER_L:
+                exceeded.append(f"{wh_per_l:.0f} Wh/L")
+            elif wh_per_l > warn_wh_per_l:
+                near_ceiling.append(f"{wh_per_l:.0f} Wh/L")
+        if exceeded:
+            issues.append(
+                {
+                    "check": "battery_energy_density_exceeded",
+                    "severity": "ERROR",
+                    "component": item.item,
+                    "message": (
+                        f"Battery pack energy density ({', '.join(exceeded)}) exceeds realistic pack-level "
+                        f"ceilings ({BATTERY_PACK_MAX_WH_PER_KG:.0f} Wh/kg, {BATTERY_PACK_MAX_WH_PER_L:.0f} Wh/L) "
+                        "for Li-ion/LiFePO4 packs; correct the stated Wh, mass, or volume."
+                    ),
+                }
+            )
+        elif near_ceiling:
+            issues.append(
+                {
+                    "check": "battery_energy_density_exceeded",
+                    "severity": "WARNING",
+                    "component": item.item,
+                    "message": (
+                        f"Battery pack energy density ({', '.join(near_ceiling)}) is approaching realistic "
+                        f"pack-level ceilings ({BATTERY_PACK_MAX_WH_PER_KG:.0f} Wh/kg, {BATTERY_PACK_MAX_WH_PER_L:.0f} Wh/L); "
+                        "verify the claim against a cell datasheet including housing and BMS mass/volume."
+                    ),
+                }
+            )
+
+        # 2. Continuous discharge C-rate: load demand and contract demand vs. the stated cell rating
+        if chemistry == "lifepo4":
+            default_hard_c, default_soft_c, declared_ceiling_c = 3.0, 2.0, 5.0
+        else:
+            default_hard_c, default_soft_c, declared_ceiling_c = 5.0, 3.0, 10.0
+
+        declared_c = _battery_declared_c_rate(text)
+        discharge_a = _battery_discharge_current_a(text)
+        if declared_c is None and discharge_a and capacity_ah:
+            declared_c = round(discharge_a / capacity_ah, 2)
+
+        contract_operating_a, contract_rating_a = _battery_contract_currents(project, item)
+        if declared_c is None and contract_rating_a and capacity_ah:
+            declared_c = round(contract_rating_a / capacity_ah, 2)
+
+        required_c: float | None = None
+        if active_load_watts > 0 and voltage_v and capacity_ah:
+            required_c = round((active_load_watts / voltage_v) / capacity_ah, 2)
+        if contract_operating_a and capacity_ah:
+            contract_c = round(contract_operating_a / capacity_ah, 2)
+            required_c = max(required_c, contract_c) if required_c is not None else contract_c
+
+        c_rate_flagged = False
+        if required_c is not None:
+            if declared_c is not None:
+                if required_c > declared_c:
+                    issues.append(
+                        {
+                            "check": "battery_c_rate_exceeded",
+                            "severity": "ERROR",
+                            "component": item.item,
+                            "message": (
+                                f"Required continuous discharge ({required_c:.2f}C from "
+                                f"{active_load_watts:.0f} W load) exceeds the stated cell rating "
+                                f"({declared_c:g}C continuous); use higher-rate cells, more parallel "
+                                "cells, or reduce peak load."
+                            ),
+                        }
+                    )
+                    c_rate_flagged = True
+                elif required_c > declared_c * 0.8:
+                    issues.append(
+                        {
+                            "check": "battery_c_rate_exceeded",
+                            "severity": "WARNING",
+                            "component": item.item,
+                            "message": (
+                                f"Required continuous discharge ({required_c:.2f}C) is above 80% of the "
+                                f"stated cell rating ({declared_c:g}C continuous); leave headroom for "
+                                "aging, low temperature, and load transients."
+                            ),
+                        }
+                    )
+                    c_rate_flagged = True
+            elif required_c > default_hard_c:
+                issues.append(
+                    {
+                        "check": "battery_c_rate_exceeded",
+                        "severity": "ERROR",
+                        "component": item.item,
+                        "message": (
+                            f"Required continuous discharge ({required_c:.2f}C from {active_load_watts:.0f} W load) "
+                            f"exceeds the conservative safe continuous rating ({default_hard_c:g}C) for this "
+                            "chemistry with no higher cell rating stated; specify rated cells and verify the datasheet."
+                        ),
+                    }
+                )
+                c_rate_flagged = True
+            elif required_c > default_soft_c:
+                issues.append(
+                    {
+                        "check": "battery_c_rate_exceeded",
+                        "severity": "WARNING",
+                        "component": item.item,
+                        "message": (
+                            f"Required continuous discharge ({required_c:.2f}C from {active_load_watts:.0f} W load) "
+                            f"exceeds the conservative continuous guidance ({default_soft_c:g}C) for this chemistry "
+                            "and no cell rating is stated; confirm the cell datasheet supports continuous discharge at this rate."
+                        ),
+                    }
+                )
+                c_rate_flagged = True
+        if not c_rate_flagged and declared_c is not None and declared_c > declared_ceiling_c:
+            issues.append(
+                {
+                    "check": "battery_c_rate_exceeded",
+                    "severity": "WARNING",
+                    "component": item.item,
+                    "message": (
+                        f"Stated continuous discharge rating ({declared_c:g}C) exceeds typical continuous guidance "
+                        f"({declared_ceiling_c:g}C) for this chemistry; verify it is a continuous rating, not a peak/burst rating."
+                    ),
+                }
+            )
+
+        # 3. BMS / thermal cutoff protection must be documented (BOM, contracts, or FMEA)
+        if not protection_present:
+            issues.append(
+                {
+                    "check": "battery_protection_missing",
+                    "severity": "ERROR",
+                    "component": item.item,
+                    "message": (
+                        "Lithium battery pack has no documented BMS, protection circuit, or thermal cutoff "
+                        "in the parts list, interface contracts, or FMEA safeguards; add a BMS/protection "
+                        "board with overcharge, over-discharge, and thermal cutoff protection."
+                    ),
+                }
+            )
+
+        packs.append(
+            {
+                "component": item.item,
+                "chemistry": chemistry,
+                "voltage_v": voltage_v,
+                "capacity_ah": capacity_ah,
+                "energy_wh": energy_wh,
+                "mass_kg": mass_kg,
+                "volume_l": volume_l,
+                "wh_per_kg": wh_per_kg,
+                "wh_per_l": wh_per_l,
+                "declared_continuous_c": declared_c,
+                "required_continuous_c": required_c,
+                "protection_present": protection_present,
+            }
+        )
+
+    return issues, packs
+
+
+def check_battery_pack(project: PhysicalProject) -> list[dict[str, Any]]:
+    """Standalone Li-ion/LiFePO4 pack check: energy-density ceilings, continuous C-rate, and BMS protection."""
+    issues, _packs = _evaluate_battery_packs(project)
+    return issues
+
+
 def run_physical_sanity_checks(project: PhysicalProject) -> dict[str, Any]:
     """Run all automated physical reality, interface-mating, and universal engineering-law checks."""
     universal = run_universal_engineering_checks(project)
+    battery_issues, battery_packs = _evaluate_battery_packs(project)
     issues = (
         check_geometry_fit(project)
         + check_airflow_and_power(project)
+        + battery_issues
         + check_interface_mating(project)
         + check_injection_molding_dfm(project)
         + universal["issues"]
@@ -905,6 +1343,7 @@ def run_physical_sanity_checks(project: PhysicalProject) -> dict[str, Any]:
         "universal_engineering": {
             k: v for k, v in universal.items() if k != "issues"
         },
+        "battery_pack": battery_packs,
         "landed_cost_1k": landed,
         "sourcing_readiness": {
             "total_parts": len(project.bom),
