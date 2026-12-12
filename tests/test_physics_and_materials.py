@@ -200,6 +200,20 @@ class TestPhysicsAndMaterials(unittest.TestCase):
         ]
         self.assertEqual(molding, [])
 
+        # Missing/None notes should warn cleanly rather than raising AttributeError.
+        proj.enclosure = EnclosureDimensions(
+            width_mm=200.0, depth_mm=350.0, height_mm=360.0, wall_mm=2.5, notes=None  # type: ignore[arg-type]
+        )
+        molding = [
+            i["check"]
+            for i in run_physical_sanity_checks(proj)["issues"]
+            if i["check"].startswith("injection_molding")
+        ]
+        self.assertEqual(
+            molding,
+            ["injection_molding_draft_angle", "injection_molding_tooling_amortization"],
+        )
+
     def test_build_goal_modes_tailor_analysis_and_manual(self) -> None:
         from phyre.analysis import run_full_analysis
 

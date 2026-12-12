@@ -846,7 +846,7 @@ def check_injection_molding_dfm(project: PhysicalProject) -> list[dict[str, Any]
             }
         )
 
-    notes = project.enclosure.notes.lower()
+    notes = (project.enclosure.notes or "").lower()
     if not any(k in notes for k in ("draft", "demold", "de-mold", "release angle")):
         issues.append(
             {

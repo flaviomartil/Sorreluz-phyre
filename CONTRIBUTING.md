@@ -1,30 +1,38 @@
 # Contributing to PhyRE
 
-Core modules in `src/phyre/` use the Python 3.10+ standard library without required third-party dependencies. Optional dependencies (such as `cadquery`) are declared in `pyproject.toml`.
+Core modules in `src/phyre/` use the Python 3.10+ standard library without required third-party dependencies. Optional tools (such as `cadquery`, `build123d`, `OpenSCAD`, or `SKiDL`) are kept outside core runtime requirements.
 
-This repository stores the PhyRE engine only—do not commit commercial product teardowns, copyrighted manuals, proprietary CAD exports, or firmware binaries.
+This repository stores the PhyRE engine only—do not commit commercial product teardowns, copyrighted manuals, proprietary three-dimensional exports, or firmware binaries.
 
-## Contribution Areas
+## Where Community Contributions Help Most
 
-### 1. Public OSINT Connectors (`src/phyre/osint.py`)
-- EPO Espacenet OPS and Lens.org patent queries
-- Regulatory certification parsers (UL, FCC OET, AHAM, CARB, NSF/IAPMO)
-- iFixit teardown and repairability API adapter
-- Component distributor pricing adapters (DigiKey, Mouser, LCSC, Octopart)
+We especially welcome contributions rooted in real-world hardware building, domain expertise, and hands-on testing in external engineering tools—areas where practical engineering experience improves the engine far more than boilerplate code:
 
-### 2. Exporters (`src/phyre/generators.py`)
-- `build123d` and `OpenSCAD` parametric enclosure generators
-- `KiCad` and `SKiDL` starter schematic generators
+### 1. Real-World Workbench Validation & Calibration
+- Build a physical prototype from a PhyRE manual and report where assumptions, wiring pinouts, tolerances, thermal estimates, or assembly steps broke on an actual workbench.
+- Submit calibrated improvements backed by real measurements (without committing proprietary third-party manuals or branded teardowns).
 
-### 3. Engineering Analyzers (`src/phyre/analysis.py`)
-- Commodity raw-material cost reference tables (polymers, metals, glass, cells, PCBs)
-- Domain-specific physics validation modules (thermal, fluidics, aerodynamics, acoustics, battery/BMS)
+### 2. Specialist Engineering Domain Reviews
+- Audit and strengthen physics, materials, and manufacturing rules in `src/phyre/engineering.py`, `src/phyre/physics.py`, and `src/phyre/materials.py` across specialized domains:
+  - Thermal management, acoustics, and vibration isolation
+  - Battery safety, charging protection, and power electronics
+  - Injection-molding, sheet-metal, and machining manufacturability rules
+  - Regulatory and safety-certification failure modes
 
-### 4. Technical Brief UI & MCP Server (`src/phyre/web_ui.py`, `src/phyre/mcp_server.py`)
-- Multi-project comparison views and printable PDF/report layouts
-- Additional MCP resources and stage workflow tools
+### 3. End-to-End Verification in Real Desktop Engineering Tools
+- Open generated outputs (`cad_starter.py`, `build123d` scripts, `OpenSCAD` scripts, and `KiCad` / `SKiDL` netlists) inside the actual desktop applications (`CadQuery`, `build123d`, `OpenSCAD`, `FreeCAD`, `KiCad`).
+- Fix real geometry orientation bugs, solid boolean failures, footprint/library issues, or manufacturability defects that plain text syntax checks cannot catch.
 
-## Local Setup
+### 4. New Hardware Categories & Edge Cases
+- Test PhyRE on hardware categories beyond countertop appliances (such as robotics, optics, audio gear, portable power tools, or lab instruments) and submit targeted fixes where current classifiers or generators make overly narrow assumptions.
+
+## Quality Expectations
+
+- Prefer focused, thoroughly verified pull requests over large batches of untested changes.
+- When changing a geometry or electronics exporter, verify the generated output in the real target tool whenever possible (or via the optional exporter integration workflow).
+- Keep all repository code and unit tests synthetic and brand-free (`tests/fixtures.py`).
+
+## Local Setup & Verification
 
 ```bash
 git clone https://github.com/Sorreluz/phyre.git
@@ -34,11 +42,12 @@ PYTHONPATH=src python3 -m phyre check . --strict
 ```
 
 ## Pull Request Checklist
-1. Keep core `src/phyre/` free of required third-party dependencies.
-2. Add synthetic, brand-free unit tests in `tests/` covering new functionality.
-3. Verify tests and clean-room compliance pass locally:
+
+1. Keep core `src/phyre/` free of required third-party packages.
+2. Add synthetic, brand-free unit tests in `tests/` covering both passing and failing edge cases.
+3. Verify both local checks pass:
    ```bash
    PYTHONPATH=src python3 -m unittest discover -s tests -v
    PYTHONPATH=src python3 -m phyre check . --strict
    ```
-4. Sign off commits using the Developer Certificate of Origin (`git commit -s`), confirming you authored the work or have the right to submit it under the MIT license. CI checks every PR automatically.
+4. Sign off every commit with the Developer Certificate of Origin (`git commit -s`), confirming you authored the work or have the right to contribute it under the MIT license. Automated checks verify sign-offs on every pull request.
