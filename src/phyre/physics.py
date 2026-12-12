@@ -896,8 +896,9 @@ _BATTERY_CM3_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(?:cm3|cm³|cc)\b", re.IGNORE
 _BATTERY_SERIES_RE = re.compile(r"\b(\d{1,2})\s*S(?:\d{1,2}P)?\b", re.IGNORECASE)
 _BATTERY_C_RATE_RES = (
     re.compile(r"continuous(?:\s+discharge|\s+current)?[^.;,]{0,25}?(\d+(?:\.\d+)?)\s*C\b", re.IGNORECASE),
-    re.compile(r"\b(\d+(?:\.\d+)?)\s*C\s*(?:continuous|discharge|drain|max(?:imum)?)\b", re.IGNORECASE),
+    re.compile(r"\b(\d+(?:\.\d+)?)\s*C\s*(?:continuous|discharge|drain|max(?:imum)?|rated|rating)\b", re.IGNORECASE),
     re.compile(r"(?:discharge|drain)(?:\s+rate)?[^.;,]{0,25}?(\d+(?:\.\d+)?)\s*C\b", re.IGNORECASE),
+    re.compile(r"(?:rated|rating|capable\s+of)\s*(?:at\s*)?(\d+(?:\.\d+)?)\s*C\b", re.IGNORECASE),
 )
 _BATTERY_DISCHARGE_A_RES = (
     re.compile(r"continuous\s+(?:discharge\s+)?(?:current\s*)?[:=]?\s*(\d+(?:\.\d+)?)\s*A\b", re.IGNORECASE),
@@ -921,10 +922,23 @@ _BATTERY_MANAGEMENT_HINTS = (
 )
 # Accessories / primary cells that mention a battery but are not a rechargeable
 # lithium pack: chargers, holders, cables, coin/button cells, and alkaline cells.
+# Core hints apply anywhere in the BOM line; the accessory phrases below are
+# checked against the item name only, so a pack whose spec merely mentions
+# e.g. a connector is not misclassified.
 _BATTERY_NON_PACK_HINTS = (
-    "charger", "charging", "holder", "cable", "coin cell", "coin-cell", "coin battery",
-    "button cell", "button-cell", "alkaline",
-    "cr2032", "cr2016", "cr2025", "cr2450",
+    "charger", "charging", "recharger", "holder", "cable", "coin cell", "coin-cell", "coin battery",
+    "coin lithium", "lithium coin", "button cell", "button-cell", "button battery", "alkaline",
+    "cr2032", "cr2016", "cr2025", "cr2450", "cr2012", "cr1620", "cr1632", "cr1220", "cr1216",
+    "br2032", "lr44", "lr1130", "sr44", "sr626",
+    "non-rechargeable", "non rechargeable", "primary lithium",
+)
+_BATTERY_NON_PACK_ITEM_HINTS = (
+    "battery case", "battery tray", "battery cover", "battery lid", "battery adapter",
+    "battery connector", "battery terminal", "battery strap", "battery sleeve",
+    "battery compartment", "battery socket", "battery clip", "battery cap", "battery dock",
+    "battery cradle", "charging dock", "charging cradle", "battery mount", "battery bracket",
+    "battery sled", "battery carrier", "battery spacer", "battery insulator",
+    "battery lead", "battery wire",
 )
 _BATTERY_PROTECTION_TOKENS = (
     "bms", "battery management", "protection circuit", "protection board",
@@ -936,9 +950,12 @@ _BATTERY_PROTECTION_TOKENS = (
 )
 
 
-def _battery_chemistry(text_low: str) -> str | None:
+def _battery_chemistry(text_low: str, item_low: str | None = None) -> str | None:
     """Classify a BOM line as a lifepo4 pack, a li_ion pack, or not a lithium battery."""
     if any(h in text_low for h in _BATTERY_NON_PACK_HINTS):
+        return None
+    item_scope = item_low if item_low is not None else text_low
+    if any(h in item_scope for h in _BATTERY_NON_PACK_ITEM_HINTS):
         return None
     has_lithium = any(h in text_low for h in _BATTERY_LITHIUM_HINTS) or any(
         h in text_low for h in _BATTERY_CELL_HINTS
@@ -955,11 +972,25 @@ def _battery_chemistry(text_low: str) -> str | None:
 
 
 _BATTERY_NEGATION_BEFORE_RE = re.compile(
-    r"\b(?:no|not|without|missing|lack|lacks|lacking|absent|none|omitted|excluded|excluding|never|unfitted|uninstalled|isn't|isnt|doesn't|doesnt|don't|dont)\b(?:[\s\-]+\w+){0,5}[\s\-]*$",
+    r"\b(?:no|not|without|missing|lack|lacks|lacking|absent|none|omitted|excluded|excluding|never|non|unfitted|uninstalled|isn't|isnt|doesn't|doesnt|don't|dont)\b(?:[\s\-]+\w+){0,8}[\s\-]*$",
     re.IGNORECASE,
 )
+# Negation after a protection token, allowing intervening descriptor nouns
+# ("BMS board not fitted", "battery management system: none") and auxiliaries
+# ("BMS has not been fitted", "BMS will not be fitted"). Positive words such
+# as "fitted" are deliberately absent from the intervening-word list, so
+# "BMS fitted, no fan" is not negated (the anchored match cannot skip "fitted").
 _BATTERY_NEGATION_AFTER_RE = re.compile(
-    r"[\s\-]*(?:(?::|=)[\s\-]*)?(?:(?:is|was)\s+)?(?:not|never|absent|missing|omitted|none|excluded|free)\b",
+    r"[\s\-(\[\"']*"
+    r"(?:(?::|=)[\s\-]*)?"
+    r"(?:(?:board|module|system|pcb|circuit|unit|pack|protection|management|thermal|"
+    r"cutoff|cut-off|required|needed|optional|but|is|was|are|were|has|have|had|will|would|"
+    r"can|could|be|been|being)\b[\s\-:,()\[\]]*){0,4}"
+    r"(?:(?:not|never)\b(?:\s+(?:be|been)\b)?\s*"
+    r"(?:fitted|installed|included|present|provided|attached|mounted|supplied|equipped|"
+    r"required|available|there|on(?:\s+board)?|onboard)\b"
+    r"|(?:not|never)\b(?=[\s\-]*[,.;]|[\s\-]*$)"
+    r"|(?:none|missing|absent|omitted|excluded|free|lacking|unfitted|uninstalled)\b)",
     re.IGNORECASE,
 )
 
@@ -967,12 +998,17 @@ _BATTERY_NEGATION_AFTER_RE = re.compile(
 def _battery_protection_token_negated(blob: str, start: int, end: int) -> bool:
     """Return True when a protection-token match is negated in its clause (e.g. 'no BMS fitted')."""
     clause_start = max(blob.rfind(d, 0, start) for d in ".;,\n") + 1
-    ends = [i for i in (blob.find(d, end) for d in ".;,\n") if i != -1]
+    # After-text may cross a comma ("BMS required, not fitted"); the anchored
+    # regex above cannot skip a positive verb such as "fitted", so crossing
+    # the comma is safe. Stop at sentence/clause terminators only.
+    ends = [i for i in (blob.find(d, end) for d in ".;\n") if i != -1]
     clause_end = min(ends) if ends else len(blob)
-    before = blob[max(clause_start, start - 45) : start]
-    after = blob[end : min(clause_end, end + 35)]
+    before = blob[max(clause_start, start - 80) : start]
+    after = blob[end : min(clause_end, end + 60)]
     if _BATTERY_NEGATION_BEFORE_RE.search(before):
-        return True
+        # "no-load BMS" describes operating mode, not absence of a BMS.
+        if not re.search(r"\bno[-\s]load[\s\-]*$", before, re.IGNORECASE):
+            return True
     return bool(_BATTERY_NEGATION_AFTER_RE.match(after))
 
 
@@ -996,6 +1032,10 @@ def _battery_protection_present(project: PhysicalProject) -> bool:
         f"{t.name} {t.target_unknown} {t.test_method} {t.pass_criteria}" for t in project.validation_tests
     ).lower()
     blob = "\n".join([bom_blob, contract_blob, fmea_blob, firmware_blob, test_blob])
+    blob = (
+        blob.replace("\u2019", "'").replace("\u2018", "'")
+        .replace("\u2013", "-").replace("\u2014", "-").replace("\u2212", "-")
+    )
     for token in _BATTERY_PROTECTION_TOKENS:
         for match in re.finditer(rf"(?<!\w){re.escape(token)}(?!\w)", blob):
             if not _battery_protection_token_negated(blob, match.start(), match.end()):
@@ -1055,34 +1095,81 @@ def _battery_volume_l(text: str) -> float | None:
     return None
 
 
-_BATTERY_TEMP_CUES = ("temperature", "temp", "ambient", "storage")
+_BATTERY_TEMP_CUES = (
+    "temperature", "temp", "ambient", "storage", "celsius", "centigrade", "degrees", "fahrenheit",
+)
+_BATTERY_TEMP_AFTER_RE = re.compile(
+    r"\s*(?:deg(?:rees?)?\b|celsius\b|centigrade\b|"
+    r"(?:(?:continuous|discharge|drain|current|max(?:imum)?|at)\s+){0,2}"
+    r"(?:temperature|temp|ambient|storage)\b)",
+    re.IGNORECASE,
+)
+
+
+def _battery_c_candidate_is_temperature(text: str, m: re.Match[str]) -> bool:
+    """Return True when a C-rate candidate number is a temperature in degrees C.
+
+    The check is tied to *this* number: cues belonging to a neighbouring
+    quantity (the 25C in '2C at 25C ambient', the 60C in '(60C max temp) 2C')
+    must not condemn a genuine rating, and a temperature must not slip
+    through merely because it is <= 30 ('tested at 25C continuous discharge').
+    """
+    num_start, _num_end = m.start(1), m.end(1)
+    # Degree symbol / unit word directly after the 'C' ("60°C", "25C ambient").
+    if text[m.end() : m.end() + 1] == "°":
+        return True
+    after = text[m.end() : m.end() + 40]
+    cut = min(
+        [i for i in (after.find(d) for d in ".;,\n()[]") if i != -1]
+        + [i for i, ch in enumerate(after) if ch.isdigit()]
+        + [len(after)]
+    )
+    if _BATTERY_TEMP_AFTER_RE.match(after[:cut]):
+        return True
+    # A negative value is a temperature-range bound, not a discharge rate.
+    if num_start > 0 and text[num_start - 1] == "-":
+        return True
+    # Upper bound of a temperature range ("-20C to 60C").
+    if re.search(
+        r"\d+(?:\.\d+)?\s*(?:°\s*)?c\s*(?:to|through|-|--|–|—)\s*$",
+        text[max(0, num_start - 40) : num_start],
+        re.IGNORECASE,
+    ):
+        return True
+    # Temperature cue inside the matched phrase itself ("discharge temperature 25C").
+    match_before = text[m.start() : num_start].lower()
+    if any(cue in match_before for cue in _BATTERY_TEMP_CUES):
+        return True
+    # Temperature cue immediately before this number in its local clause
+    # (bounded by punctuation/parentheses and by any preceding number).
+    seg_start = max(text.rfind(d, 0, num_start) for d in ".;,\n()[]") + 1
+    before_seg = text[seg_start:num_start].lower()
+    digit_positions = [i for i, ch in enumerate(before_seg) if ch.isdigit()]
+    if digit_positions:
+        before_seg = before_seg[digit_positions[-1] + 1 :]
+    if "°" in before_seg:
+        return True
+    words = re.findall(r"[a-z]+", before_seg)
+    if any(w in _BATTERY_TEMP_CUES or w.startswith("temp") for w in words[-3:]):
+        return True
+    if re.search(r"\b(?:tested|test|measured|characteri[sz]ed)\s+at\s*$", before_seg):
+        return True
+    return False
 
 
 def _battery_declared_c_rate(text: str) -> float | None:
     """Extract a stated continuous discharge C-rate, preferring 'continuous' phrasing.
 
     Temperature mentions such as 'continuous discharge max 60C' are not C-rates:
-    implausibly large values and values sitting in a temperature context are skipped.
+    implausibly large values and values sitting in a temperature context are skipped,
+    without letting a neighbouring temperature value mask a genuine rating.
     """
     for pattern in _BATTERY_C_RATE_RES:
         for m in pattern.finditer(text):
             value = float(m.group(1))
             if value > 30.0:
                 continue
-            num_start = m.start(1)
-            before = text[max(0, num_start - 50) : num_start].lower()
-            before = before[max(before.rfind(d) for d in ".;,") + 1 :]
-            after = text[m.end() : m.end() + 30].lower()
-            after_ends = [after.find(d) for d in ".;," if after.find(d) != -1]
-            if after_ends:
-                after = after[: min(after_ends)]
-            if num_start > 0 and text[num_start - 1] == "-":
-                continue
-            if any(cue in before for cue in _BATTERY_TEMP_CUES) or any(
-                cue in after for cue in _BATTERY_TEMP_CUES
-            ):
-                continue
-            if "°" in after[:5] or after.lstrip().startswith(("deg", "degrees")):
+            if _battery_c_candidate_is_temperature(text, m):
                 continue
             return round(value, 2)
     return None
@@ -1118,6 +1205,93 @@ def _battery_contract_currents(project: PhysicalProject, item: Any) -> tuple[flo
     return required_a, rating_a
 
 
+_BATTERY_QTY_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+}
+
+
+def _battery_name_qty(item_low: str) -> int:
+    """Cell count stated in the item name itself ('4x 18650 ...', 'pack of 4', 'four cells')."""
+    m = re.match(r"\s*(\d+)\s*(?:x|×)\b", item_low)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"\bpack\s+of\s+(\d+)\b", item_low)
+    if m:
+        return int(m.group(1))
+    m = re.match(r"\s*(\d+)\s+(?:18650|21700|26650|32700|14500|18350|18500|10440)\b", item_low)
+    if m:
+        return int(m.group(1))
+    m = re.match(r"\s*(one|two|three|four|five|six|seven|eight)\b", item_low)
+    if m and any(h in item_low for h in (*_BATTERY_CELL_HINTS, "cell", "li-ion", "lithium")):
+        return _BATTERY_QTY_WORDS[m.group(1)]
+    return 1
+
+
+def _battery_pack_scaling(
+    text: str,
+    item: Any,
+    chemistry: str,
+    voltage_v: float | None,
+    spec_capacity_ah: float | None,
+    stated_energy_wh: float | None,
+) -> tuple[int, float, float]:
+    """Return (effective cell qty, capacity factor, energy factor) for a BOM row.
+
+    A row for individual cells with ``proto_qty > 1`` describes per-cell
+    numbers: parallel cells multiply Ah (and Wh), series cells keep the
+    per-cell Ah at the pack voltage while Wh is the string total. Rows whose
+    spec already states pack totals ('10400mAh pack', 'pack capacity ...')
+    are not scaled. A stated discharge current in amps is a per-cell (spec
+    basis) value, so callers divide it by the *unscaled* capacity.
+    """
+    text_low = text.lower()
+    item_low = item.item.lower()
+    qty = max(int(item.proto_qty or 1), _battery_name_qty(item_low))
+    if qty <= 1 or not spec_capacity_ah:
+        return qty, 1.0, 1.0
+    nominal_v = 3.2 if chemistry == "lifepo4" else 3.7
+    pack_total_cue = bool(
+        re.search(
+            r"(?:pack|total|combined)\s+(?:capacity|energy)\b"
+            r"|\b(?:capacity|energy)\b[^.;,]{0,20}\b(?:pack|total)\b"
+            r"|\d+(?:\.\d+)?\s*(?:mah|ah|wh)\s*(?:pack|total)\b",
+            text_low,
+        )
+    )
+    if pack_total_cue:
+        return qty, 1.0, 1.0
+    # Series topology is only inferred from explicit wording; an S-config or
+    # a series voltage alone may equally describe qty identical pack units in
+    # parallel, whose capacities do add at the stated voltage.
+    series_explicit = bool(
+        re.search(r"\bin\s+series\b|series\s+(?:string|connected|connection)\b", text_low)
+    )
+    item_is_cells = "cell" in item_low
+    item_is_pack_component = "pack" in item_low and not item_is_cells
+    is_series = series_explicit and not item_is_pack_component
+    if is_series:
+        energy_factor = 1.0
+        if stated_energy_wh and voltage_v:
+            per_cell_expected = nominal_v * spec_capacity_ah
+            pack_expected = voltage_v * spec_capacity_ah
+            if (
+                abs(stated_energy_wh - per_cell_expected) / max(per_cell_expected, 1e-9) < 0.1
+                and abs(stated_energy_wh - pack_expected) / max(pack_expected, 1e-9) > 0.1
+            ):
+                energy_factor = float(qty)
+        return qty, 1.0, energy_factor
+    energy_factor = float(qty)
+    if stated_energy_wh and voltage_v:
+        per_unit_expected = voltage_v * spec_capacity_ah
+        pack_expected = per_unit_expected * qty
+        if (
+            abs(stated_energy_wh - pack_expected) / max(pack_expected, 1e-9) < 0.1
+            and abs(stated_energy_wh - per_unit_expected) / max(per_unit_expected, 1e-9) > 0.1
+        ):
+            energy_factor = 1.0
+    return qty, float(qty), energy_factor
+
+
 def _evaluate_battery_packs(project: PhysicalProject) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Check each detected Li-ion/LiFePO4 BOM line for pack energy density, C-rate, and protection."""
     issues: list[dict[str, Any]] = []
@@ -1126,7 +1300,7 @@ def _evaluate_battery_packs(project: PhysicalProject) -> tuple[list[dict[str, An
     pack_items: list[tuple[Any, str]] = []
     for item in project.bom:
         text_low = f"{item.subsystem} {item.item} {item.specification} {item.notes}".lower()
-        chemistry = _battery_chemistry(text_low)
+        chemistry = _battery_chemistry(text_low, item.item.lower())
         if chemistry is None:
             continue
         has_capacity_hint = bool(
@@ -1173,7 +1347,8 @@ def _evaluate_battery_packs(project: PhysicalProject) -> tuple[list[dict[str, An
             if series_m:
                 voltage_v = round(int(series_m.group(1)) * (3.2 if chemistry == "lifepo4" else 3.7), 2)
 
-        energy_wh = _battery_energy_wh(text)
+        stated_energy_wh = _battery_energy_wh(text)
+        energy_wh = stated_energy_wh
         if energy_wh is None and voltage_v:
             mah_m = _BATTERY_MAH_RE.search(text)
             ah_m = _BATTERY_AH_RE.search(_BATTERY_MAH_RE.sub(" ", text))
@@ -1181,13 +1356,27 @@ def _evaluate_battery_packs(project: PhysicalProject) -> tuple[list[dict[str, An
                 energy_wh = round(voltage_v * float(mah_m.group(1)) / 1000.0, 2)
             elif ah_m:
                 energy_wh = round(voltage_v * float(ah_m.group(1)), 2)
-        capacity_ah = _battery_capacity_ah(text, energy_wh, voltage_v)
-        # A row listing several cells (e.g. four 18650s) forms a pack whose total
-        # capacity at the stated voltage is qty x the per-cell capacity.
-        if capacity_ah and item.proto_qty and item.proto_qty > 1:
-            capacity_ah = round(capacity_ah * item.proto_qty, 3)
+        spec_capacity_ah = _battery_capacity_ah(text, energy_wh, voltage_v)
+        # A row listing several cells (e.g. four 18650s) forms a pack: scale the
+        # per-cell(spec-basis) capacity/energy to pack totals for the required
+        # C-rate, keeping a stated discharge current in amps on the spec basis
+        # below (per-cell amps / per-cell Ah is topology-invariant).
+        cell_qty, capacity_factor, energy_factor = _battery_pack_scaling(
+            text, item, chemistry, voltage_v, spec_capacity_ah, stated_energy_wh
+        )
+        capacity_ah = (
+            round(spec_capacity_ah * capacity_factor, 3) if spec_capacity_ah else None
+        )
+        if energy_wh and energy_factor != 1.0:
+            energy_wh = round(energy_wh * energy_factor, 2)
         mass_kg = _battery_mass_kg(text)
         volume_l = _battery_volume_l(text)
+        per_cell_cue = bool(re.search(r"per[- ]cell|each cell|/cell\b", text.lower()))
+        extensive_factor = float(cell_qty) if per_cell_cue else energy_factor
+        if mass_kg and extensive_factor != 1.0:
+            mass_kg = round(mass_kg * extensive_factor, 3)
+        if volume_l and extensive_factor != 1.0:
+            volume_l = round(volume_l * extensive_factor, 4)
 
         explicit_wh_per_kg = [float(m.group(1)) for m in _BATTERY_WH_PER_KG_RE.finditer(text)]
         explicit_wh_per_l = [float(m.group(1)) for m in _BATTERY_WH_PER_L_RE.finditer(text)]
@@ -1246,8 +1435,11 @@ def _evaluate_battery_packs(project: PhysicalProject) -> tuple[list[dict[str, An
 
         declared_c = _battery_declared_c_rate(text)
         discharge_a = _battery_discharge_current_a(text)
-        if declared_c is None and discharge_a and capacity_ah:
-            declared_c = round(discharge_a / capacity_ah, 2)
+        # Amps stated in the spec are on the spec (per-cell) basis, so divide by
+        # the unscaled capacity; contract amps are pack-level, so the pack
+        # capacity (capacity_ah) is used for that conversion below.
+        if declared_c is None and discharge_a and spec_capacity_ah:
+            declared_c = round(discharge_a / spec_capacity_ah, 2)
 
         contract_operating_a, contract_rating_a = _battery_contract_currents(project, item)
         if declared_c is None and contract_rating_a and capacity_ah:
@@ -1297,7 +1489,7 @@ def _evaluate_battery_packs(project: PhysicalProject) -> tuple[list[dict[str, An
                             "severity": "WARNING",
                             "component": item.item,
                             "message": (
-                                f"Required continuous discharge ({required_c:.2f}C) is above 80% of the "
+                                f"Required continuous discharge ({required_c:.2f}C {load_source}) is above 80% of the "
                                 f"stated cell rating ({declared_c:g}C continuous); leave headroom for "
                                 "aging, low temperature, and load transients."
                             ),
