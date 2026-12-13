@@ -12,7 +12,7 @@ from phyre.generators import compile_project_artifacts
 from phyre.materials import lookup_material
 from phyre.mcp_server import dispatch_tool
 from phyre.models import BOMItem, EnclosureDimensions, ValidationTest
-from phyre.physics import run_physical_sanity_checks
+from phyre.physics import check_battery_pack, run_physical_sanity_checks
 from phyre.pipeline import init_workspace, load_project, save_project
 from phyre.web_ui import build_supplier_url, discover_visual_assets, render_dashboard_html
 
@@ -709,6 +709,711 @@ class TestPhysicsAndMaterials(unittest.TestCase):
             rc = cli_main(["materials", "--all"])
         self.assertEqual(rc, 0)
         self.assertIn("aluminum", buf.getvalue().lower())
+    def test_battery_pack_energy_density_c_rate_and_protection(self) -> None:
+        from phyre.models import FMEAItem, InterfaceContract
+
+        def battery_project(pack_spec, motor_spec, pack_item="Li-ion Battery Pack 4S", contracts=None, fmea=None):
+            proj = make_synthetic_complete_project()
+            proj.category = "cordless power tool"
+            proj.enclosure = EnclosureDimensions(width_mm=300.0, depth_mm=250.0, height_mm=250.0, wall_mm=2.0)
+            proj.bom = [
+                BOMItem("Power", pack_item, pack_spec, 1, 85.0, 32.0, part_code="P01", part_number="SYN-BAT-1", order_url="https://example.com/products/battery-pack-1"),
+                BOMItem("Drivetrain", "Brushless Motor", motor_spec, 1, 60.0, 22.0, part_code="P02", part_number="SYN-MTR-1", order_url="https://example.com/products/motor-1"),
+            ]
+            proj.interface_contracts = contracts or []
+            proj.fmea_items = fmea or []
+            return proj
+
+        def battery_issues(proj, check_name):
+            return [i for i in check_battery_pack(proj) if i["check"] == check_name]
+
+        # 1. Passing Li-ion pack: 197 Wh/kg, 423 Wh/L, required 0.71C vs 2C rating.
+        # BMS/thermal cutoff evidence lives only in the interface contract and FMEA safeguard.
+        passing = battery_project(
+            "14.8V nominal, 10Ah, 148Wh, 0.75 kg, 100x70x50mm pack, continuous discharge 2C (20A)",
+            "14.8V DC (100W) brushless motor",
+            contracts=[
+                InterfaceContract(
+                    interface_id="IF-BAT-1",
+                    domain="electrical_power",
+                    source_part="P01",
+                    target_part="P02",
+                    source_spec="14.8V DC pack with BMS and thermal cutoff protection",
+                    target_spec="14.8V DC motor input",
+                    max_rating=20.0,
+                    operating_value=6.8,
+                    unit="A",
+                    safety_factor_min=1.25,
+                )
+            ],
+            fmea=[
+                FMEAItem(
+                    failure_mode="Battery thermal runaway",
+                    effect="Pack overheating hazard",
+                    cause="Short circuit or overcharge",
+                    severity=9,
+                    occurrence=2,
+                    detection=3,
+                    hardware_safeguard="BMS thermal cutoff, cell fuse, and NTC thermistor monitoring",
+                    verification_test="Thermal cutoff bench test",
+                )
+            ],
+        )
+        res_ok = run_physical_sanity_checks(passing)
+        self.assertTrue(res_ok["passed"], res_ok["issues"])
+        self.assertEqual(res_ok["warning_count"], 0, res_ok["issues"])
+        self.assertEqual(len(res_ok["battery_pack"]), 1)
+        pack = res_ok["battery_pack"][0]
+        self.assertEqual(pack["chemistry"], "li_ion")
+        self.assertAlmostEqual(pack["wh_per_kg"], 197.3, places=1)
+        self.assertAlmostEqual(pack["wh_per_l"], 422.9, places=1)
+        self.assertEqual(pack["declared_continuous_c"], 2.0)
+        self.assertAlmostEqual(pack["required_continuous_c"], 0.71, places=2)
+        self.assertTrue(pack["protection_present"])
+
+        # 2. Passing LiFePO4 pack with the discharge rating stated in amps (40A / 20Ah = 2C)
+        lfp_passing = battery_project(
+            "12.8V nominal, 20Ah, 256Wh, 1.9 kg, 150x100x80mm pack, continuous discharge current 40A, BMS protection board fitted",
+            "12.8V DC (128W) brushless motor",
+            pack_item="LiFePO4 Battery Pack",
+        )
+        res_lfp = run_physical_sanity_checks(lfp_passing)
+        self.assertTrue(res_lfp["passed"], res_lfp["issues"])
+        self.assertEqual(res_lfp["battery_pack"][0]["chemistry"], "lifepo4")
+        self.assertEqual(res_lfp["battery_pack"][0]["declared_continuous_c"], 2.0)
+        self.assertAlmostEqual(res_lfp["battery_pack"][0]["wh_per_kg"], 134.7, places=1)
+
+        # 3. Failing energy density: computed 370 Wh/kg and 846 Wh/L exceed pack ceilings (ERROR)
+        dense = battery_project(
+            "14.8V, 20Ah, 296Wh, 0.8 kg, 100x70x50mm pack, continuous discharge 1C, BMS protection board fitted",
+            "14.8V DC (50W) brushless motor",
+        )
+        density_issues = battery_issues(dense, "battery_energy_density_exceeded")
+        self.assertEqual(len(density_issues), 1)
+        self.assertEqual(density_issues[0]["severity"], "ERROR")
+        self.assertIn("370 Wh/kg", density_issues[0]["message"])
+        self.assertFalse(run_physical_sanity_checks(dense)["passed"])
+
+        # Explicit density claim on a LiFePO4 pack is caught the same way
+        lfp_dense = battery_project(
+            "12.8V nominal, 10Ah, claimed 300 Wh/kg, continuous discharge 2C, BMS protection board fitted",
+            "12.8V DC (50W) brushless motor",
+            pack_item="LiFePO4 Battery Pack",
+        )
+        lfp_density = battery_issues(lfp_dense, "battery_energy_density_exceeded")
+        self.assertEqual(len(lfp_density), 1)
+        self.assertEqual(lfp_density[0]["severity"], "ERROR")
+
+        # 4. Failing C-rate: 200W load needs 6.93C from a pack rated 1C continuous (ERROR)
+        overrated_load = battery_project(
+            "14.8V, 2Ah, 29.6Wh, 0.18 kg, 60x50x20mm pack, continuous discharge 1C, BMS protection board fitted",
+            "14.8V DC (200W) brushless motor",
+        )
+        c_rate_issues = battery_issues(overrated_load, "battery_c_rate_exceeded")
+        self.assertEqual(len(c_rate_issues), 1)
+        self.assertEqual(c_rate_issues[0]["severity"], "ERROR")
+        self.assertFalse(run_physical_sanity_checks(overrated_load)["passed"])
+
+        # Same pack at 20W load needs 0.85C: above 80% of rating, so WARNING only
+        tight_load = battery_project(
+            "14.8V, 2Ah, 29.6Wh, 0.18 kg, 60x50x20mm pack, continuous discharge 1C, BMS protection board fitted",
+            "14.8V DC (20W) brushless motor",
+        )
+        tight_issues = battery_issues(tight_load, "battery_c_rate_exceeded")
+        self.assertEqual(len(tight_issues), 1)
+        self.assertEqual(tight_issues[0]["severity"], "WARNING")
+
+        # 5. Missing BMS/thermal cutoff evidence in BOM, contracts, and FMEA (ERROR)
+        unprotected = battery_project(
+            "14.8V nominal, 10Ah, 148Wh, 0.75 kg, 100x70x50mm pack, continuous discharge 2C (20A)",
+            "14.8V DC (100W) brushless motor",
+        )
+        protection_issues = battery_issues(unprotected, "battery_protection_missing")
+        self.assertEqual(len(protection_issues), 1)
+        self.assertEqual(protection_issues[0]["severity"], "ERROR")
+        self.assertFalse(run_physical_sanity_checks(unprotected)["passed"])
+
+        # 6. Non-lithium batteries are out of scope and must not be flagged
+        lead_acid = battery_project(
+            "12V, 20Ah, 240Wh, 0.5 kg lead-acid battery pack",
+            "12V DC (50W) brushless motor",
+            pack_item="Lead-Acid Battery Pack",
+        )
+        self.assertEqual(check_battery_pack(lead_acid), [])
+
+    def test_battery_pack_review_edge_cases(self) -> None:
+        from phyre.models import InterfaceContract
+
+        def edge_project(pack_item, pack_spec, motor_spec, qty=1, contracts=None):
+            proj = make_synthetic_complete_project()
+            proj.category = "cordless power tool"
+            proj.enclosure = EnclosureDimensions(width_mm=300.0, depth_mm=250.0, height_mm=250.0, wall_mm=2.0)
+            proj.bom = [
+                BOMItem("Power", pack_item, pack_spec, qty, 85.0, 32.0, part_code="P01"),
+                BOMItem("Drivetrain", "Brushless Motor", motor_spec, 1, 60.0, 22.0, part_code="P02"),
+            ]
+            proj.interface_contracts = contracts or []
+            proj.fmea_items = []
+            return proj
+
+        # 1. Chargers, holders, cables, coin cells, and alkaline batteries are not packs.
+        for name, spec in [
+            ("Li-ion Battery Charger", "4.2V charger for 18650 cells, 2600mAh"),
+            ("18650 Battery Holder", "Holder for two 18650 cells, 3.7V"),
+            ("CR2032 Coin Cell Battery", "3V CR2032 coin cell"),
+            ("AA Alkaline Battery Pack", "12V alkaline battery pack, 20Ah"),
+            ("Li-ion Battery Cable", "Battery lead cable, 22AWG"),
+        ]:
+            proj = edge_project(name, spec, "12V DC (50W) brushless motor")
+            self.assertEqual(check_battery_pack(proj), [], name)
+
+        # 2. Negated protection wording must not count as BMS evidence.
+        for spec in [
+            "14.8V, 10Ah, 148Wh, 0.75 kg pack, continuous discharge 2C, no BMS fitted",
+            "14.8V, 10Ah, 148Wh, 0.75 kg pack, continuous discharge 2C, BMS not fitted",
+            "14.8V, 10Ah, 148Wh, 0.75 kg pack, continuous discharge 2C, shipped without a BMS",
+        ]:
+            proj = edge_project("Li-ion Battery Pack 4S", spec, "14.8V DC (100W) brushless motor")
+            issues = [i for i in check_battery_pack(proj) if i["check"] == "battery_protection_missing"]
+            self.assertEqual(len(issues), 1, spec)
+
+        positive = edge_project(
+            "Li-ion Battery Pack 4S",
+            "14.8V, 10Ah, 148Wh, 0.75 kg pack, continuous discharge 2C, BMS board fitted",
+            "14.8V DC (100W) brushless motor",
+        )
+        self.assertEqual(
+            [i for i in check_battery_pack(positive) if i["check"] == "battery_protection_missing"], []
+        )
+
+        # 3. A temperature value must not be parsed as a discharge C-rate.
+        temp_project = edge_project(
+            "Li-ion Battery Pack 4S",
+            "14.8V, 10Ah, 148Wh, 0.75 kg pack, continuous discharge max 60C, BMS protection board fitted",
+            "14.8V DC (100W) brushless motor",
+        )
+        pack = run_physical_sanity_checks(temp_project)["battery_pack"][0]
+        self.assertIsNone(pack["declared_continuous_c"])
+        self.assertEqual(
+            [i for i in check_battery_pack(temp_project) if i["check"] == "battery_c_rate_exceeded"], []
+        )
+
+        # 4. Four parallel cells share the load: required C-rate uses total capacity.
+        multi = edge_project(
+            "18650 Li-ion Cells",
+            "3.7V, 2600mAh, 9.62Wh, continuous discharge 2C, BMS protection board fitted",
+            "3.7V DC (20W) brushless motor",
+            qty=4,
+        )
+        multi_pack = run_physical_sanity_checks(multi)["battery_pack"][0]
+        self.assertAlmostEqual(multi_pack["capacity_ah"], 10.4, places=3)
+        self.assertAlmostEqual(multi_pack["required_continuous_c"], 0.65, places=2)
+        self.assertEqual(
+            [i for i in check_battery_pack(multi) if i["check"] == "battery_c_rate_exceeded"], []
+        )
+
+        # 5. Contract-driven load current must not be reported as a 0 W load.
+        contract_only = edge_project(
+            "Li-ion Battery Pack 4S",
+            "14.8V, 2Ah, 29.6Wh, 0.18 kg pack, continuous discharge 1C, BMS protection board fitted",
+            "14.8V DC brushless motor",
+            contracts=[
+                InterfaceContract(
+                    interface_id="IF-BAT-1",
+                    domain="electrical_power",
+                    source_part="P01",
+                    target_part="P02",
+                    source_spec="14.8V DC battery pack",
+                    target_spec="14.8V DC motor input",
+                    max_rating=20.0,
+                    operating_value=10.0,
+                    unit="A",
+                    safety_factor_min=1.25,
+                )
+            ],
+        )
+        c_issues = [i for i in check_battery_pack(contract_only) if i["check"] == "battery_c_rate_exceeded"]
+        self.assertEqual(len(c_issues), 1)
+        self.assertNotIn("0 W load", c_issues[0]["message"])
+        self.assertIn("interface contract", c_issues[0]["message"].lower())
+
+    def test_battery_pack_review_variants_hardened(self) -> None:
+        from phyre.models import InterfaceContract
+
+        def edge_project(pack_item, pack_spec, motor_spec, qty=1, contracts=None):
+            proj = make_synthetic_complete_project()
+            proj.category = "cordless power tool"
+            proj.enclosure = EnclosureDimensions(width_mm=300.0, depth_mm=250.0, height_mm=250.0, wall_mm=2.0)
+            proj.bom = [
+                BOMItem("Power", pack_item, pack_spec, qty, 85.0, 32.0, part_code="P01"),
+                BOMItem("Drivetrain", "Brushless Motor", motor_spec, 1, 60.0, 22.0, part_code="P02"),
+            ]
+            proj.interface_contracts = contracts or []
+            proj.fmea_items = []
+            return proj
+
+        def declared(pack_item, pack_spec, motor_spec="14.8V DC (100W) brushless motor", qty=1, contracts=None):
+            proj = edge_project(pack_item, pack_spec, motor_spec, qty, contracts)
+            return proj, run_physical_sanity_checks(proj)["battery_pack"][0]
+
+        # 1. More non-pack accessories and primary cells; a real pack whose
+        # spec mentions a connector stays a pack.
+        for name, spec in [
+            ("18650 Battery Case", "Plastic case for 18650 cells"),
+            ("Battery Adapter for Li-ion Pack", "Adapter"),
+            ("18650 Battery Tray", "Tray for two cells"),
+            ("CR2032 Battery", "3V lithium coin cell"),
+            ("LR44 Button Battery", "1.5V button cell"),
+        ]:
+            proj = edge_project(name, spec, "12V DC (50W) brushless motor")
+            self.assertEqual(check_battery_pack(proj), [], name)
+        proj, pack = declared(
+            "Li-ion Battery Pack 4S",
+            "14.8V, 10Ah, 148Wh, continuous discharge 2C, XT60 battery connector fitted, BMS fitted",
+        )
+        self.assertEqual(pack["chemistry"], "li_ion")
+
+        # 2. Negated protection with intervening nouns/auxiliaries; positive
+        # controls are not negated by an unrelated clause.
+        for suffix in [
+            "BMS board not fitted",
+            "battery management system not fitted",
+            "BMS: none",
+            "BMS (none fitted)",
+            "BMS has not been fitted",
+            "BMS will not be fitted",
+            "externally mounted BMS required but not fitted",
+        ]:
+            proj = edge_project(
+                "Li-ion Battery Pack 4S",
+                f"14.8V, 10Ah, 148Wh, continuous discharge 2C, {suffix}",
+                "14.8V DC (100W) brushless motor",
+            )
+            issues = [i for i in check_battery_pack(proj) if i["check"] == "battery_protection_missing"]
+            self.assertEqual(len(issues), 1, suffix)
+        for suffix in ["BMS fitted; no fan fitted", "BMS board fitted (not sold separately)"]:
+            proj = edge_project(
+                "Li-ion Battery Pack 4S",
+                f"14.8V, 10Ah, 148Wh, continuous discharge 2C, {suffix}",
+                "14.8V DC (100W) brushless motor",
+            )
+            issues = [i for i in check_battery_pack(proj) if i["check"] == "battery_protection_missing"]
+            self.assertEqual(issues, [], suffix)
+
+        # 3. Temperatures must not become (or mask) a discharge rating.
+        _, pack = declared(
+            "Li-ion Battery Pack 4S",
+            "14.8V, 10Ah, 148Wh, tested at 25C continuous discharge, BMS fitted",
+        )
+        self.assertIsNone(pack["declared_continuous_c"])
+        for spec in [
+            "14.8V, 10Ah, 148Wh, continuous discharge 2C at 25C ambient, BMS fitted",
+            "14.8V, 10Ah, 148Wh, continuous discharge (60C max temp) 2C continuous, BMS fitted",
+            "14.8V, 10Ah, 148Wh, continuous discharge max 60C, rated 2C, BMS fitted",
+        ]:
+            _, pack = declared("Li-ion Battery Pack 4S", spec)
+            self.assertEqual(pack["declared_continuous_c"], 2.0, spec)
+
+        # 4. Multi-cell rows: amps-basis rating, pack-total spec, item-name
+        # quantity, and an explicitly series string.
+        proj, pack = declared(
+            "18650 Li-ion Cells",
+            "3.7V, 2600mAh, 9.62Wh, continuous discharge current 5.2A, BMS fitted",
+            "3.7V DC (20W) brushless motor",
+            qty=4,
+        )
+        self.assertAlmostEqual(pack["capacity_ah"], 10.4, places=3)
+        self.assertAlmostEqual(pack["energy_wh"], 38.48, places=2)
+        self.assertEqual(pack["declared_continuous_c"], 2.0)
+        self.assertEqual(
+            [i for i in check_battery_pack(proj) if i["check"] == "battery_c_rate_exceeded"], []
+        )
+
+        _, pack = declared(
+            "18650 Pack",
+            "3.7V, 10400mAh, 38.48Wh pack, continuous discharge 2C, BMS fitted",
+            "3.7V DC (20W) brushless motor",
+            qty=4,
+        )
+        self.assertAlmostEqual(pack["capacity_ah"], 10.4, places=3)
+        self.assertAlmostEqual(pack["required_continuous_c"], 0.65, places=2)
+
+        _, pack = declared(
+            "4x 18650 Li-ion Cells",
+            "3.7V, 2600mAh, continuous discharge 2C, BMS fitted",
+            "3.7V DC (20W) brushless motor",
+        )
+        self.assertAlmostEqual(pack["capacity_ah"], 10.4, places=3)
+
+        _, pack = declared(
+            "18650 Cells (series string)",
+            "14.8V, 2600mAh, 9.62Wh per cell in series, continuous discharge 2C, BMS fitted",
+            "14.8V DC (20W) brushless motor",
+            qty=4,
+        )
+        self.assertAlmostEqual(pack["capacity_ah"], 2.6, places=3)
+        self.assertAlmostEqual(pack["energy_wh"], 38.48, places=2)
+
+        # 5. Contract-only wording also applies on the >80% warning path.
+        contract_warn = edge_project(
+            "Li-ion Battery Pack 4S",
+            "14.8V, 2Ah, 29.6Wh, continuous discharge 1C, BMS fitted",
+            "14.8V DC brushless motor",
+            contracts=[
+                InterfaceContract(
+                    interface_id="IF-BAT-1",
+                    domain="electrical_power",
+                    source_part="P01",
+                    target_part="P02",
+                    source_spec="14.8V DC battery pack",
+                    target_spec="14.8V DC motor input",
+                    max_rating=20.0,
+                    operating_value=1.7,
+                    unit="A",
+                    safety_factor_min=1.25,
+                )
+            ],
+        )
+        w_issues = [i for i in check_battery_pack(contract_warn) if i["check"] == "battery_c_rate_exceeded"]
+        self.assertEqual(len(w_issues), 1)
+        self.assertEqual(w_issues[0]["severity"], "WARNING")
+        self.assertNotIn("0 W load", w_issues[0]["message"])
+        self.assertIn("interface contract", w_issues[0]["message"].lower())
+
+    def test_battery_pack_review_round2_variants(self) -> None:
+        from phyre.models import InterfaceContract
+
+        def edge_project(pack_item, pack_spec, motor_spec, qty=1, contracts=None):
+            proj = make_synthetic_complete_project()
+            proj.category = "cordless power tool"
+            proj.enclosure = EnclosureDimensions(width_mm=300.0, depth_mm=250.0, height_mm=250.0, wall_mm=2.0)
+            proj.bom = [
+                BOMItem("Power", pack_item, pack_spec, qty, 85.0, 32.0, part_code="P01"),
+                BOMItem("Drivetrain", "Brushless Motor", motor_spec, 1, 60.0, 22.0, part_code="P02"),
+            ]
+            proj.interface_contracts = contracts or []
+            proj.fmea_items = []
+            return proj
+
+        def declared(pack_item, pack_spec, motor_spec="14.8V DC (100W) brushless motor", qty=1):
+            proj = edge_project(pack_item, pack_spec, motor_spec, qty)
+            return proj, run_physical_sanity_checks(proj)["battery_pack"][0]
+
+        # 1. Further non-pack accessories / primary cells are not packs.
+        for name, spec in [
+            ("Battery Box", "Plastic box for 18650 cells"),
+            ("Battery Tester", "Tests 18650 cells 2600mAh"),
+            ("18650 Battery Spot Welder", ""),
+            ("Battery Contacts", "Spring contacts"),
+            ("Spacer for 18650 Battery", ""),
+            ("CR123A Battery", "3V lithium primary cell"),
+            ("ER14505 Battery", "3.6V lithium thionyl chloride primary cell"),
+            ("Battery Stand", ""),
+        ]:
+            proj = edge_project(name, spec, "12V DC (50W) brushless motor")
+            self.assertEqual(check_battery_pack(proj), [], name)
+
+        # 2. Further negated protection wording.
+        for suffix in [
+            "BMS-less pack",
+            "pack excludes a BMS board",
+            "BMS not yet fitted",
+            "BMS not currently fitted",
+            "BMS isn't fitted",
+            "absence of BMS fitted",
+        ]:
+            proj = edge_project(
+                "Li-ion Battery Pack 4S",
+                f"14.8V, 10Ah, 148Wh, continuous discharge 2C, {suffix}",
+                "14.8V DC (100W) brushless motor",
+            )
+            issues = [i for i in check_battery_pack(proj) if i["check"] == "battery_protection_missing"]
+            self.assertEqual(len(issues), 1, suffix)
+
+        # 3. Ambient/test temperatures in discharge phrasing are not ratings,
+        # while a genuine low rating in the same sentence still parses.
+        for spec in [
+            "14.8V, 10Ah, 148Wh, continuous discharge at 25C, BMS fitted",
+            "14.8V, 10Ah, 148Wh, continuous discharge max 25C, BMS fitted",
+            "14.8V, 10Ah, 148Wh, discharge at 25C continuous, BMS fitted",
+        ]:
+            _, pack = declared("Li-ion Battery Pack 4S", spec)
+            self.assertIsNone(pack["declared_continuous_c"], spec)
+        _, pack = declared(
+            "Li-ion Battery Pack 4S",
+            "14.8V, 10Ah, 148Wh, continuous discharge at 25C ambient, rated 2C, BMS fitted",
+        )
+        self.assertEqual(pack["declared_continuous_c"], 2.0)
+
+        # 4. Series cells inferred from pack voltage x cell count, and
+        # item-name quantities in "x4" suffix form.
+        _, pack = declared(
+            "18650 Cells (4S pack)",
+            "14.8V, 2600mAh, 38.48Wh, continuous discharge 2C, BMS fitted",
+            "14.8V DC (20W) brushless motor",
+            qty=4,
+        )
+        self.assertAlmostEqual(pack["capacity_ah"], 2.6, places=3)
+        self.assertAlmostEqual(pack["energy_wh"], 38.48, places=2)
+        _, pack = declared(
+            "18650 Cells x4",
+            "3.7V, 2600mAh, continuous discharge 2C, BMS fitted",
+            "3.7V DC (20W) brushless motor",
+        )
+        self.assertAlmostEqual(pack["capacity_ah"], 10.4, places=3)
+
+        # 5. Contract tied to the pack by spec wording (not part code/item
+        # name) still drives the contract-current message, never "0 W load".
+        contract_proj = edge_project(
+            "Li-ion Battery Pack 4S",
+            "14.8V, 2Ah, 29.6Wh, continuous discharge 1C, BMS fitted",
+            "14.8V DC brushless motor",
+            contracts=[
+                InterfaceContract(
+                    interface_id="IF-BAT-1",
+                    domain="electrical_power",
+                    source_part="Power Source",
+                    target_part="Motor",
+                    source_spec="14.8V DC pack",
+                    target_spec="14.8V DC motor input",
+                    max_rating=20.0,
+                    operating_value=10.0,
+                    unit="A",
+                    safety_factor_min=1.25,
+                )
+            ],
+        )
+        c_issues = [i for i in check_battery_pack(contract_proj) if i["check"] == "battery_c_rate_exceeded"]
+        self.assertEqual(len(c_issues), 1)
+        self.assertNotIn("0 W", c_issues[0]["message"])
+        self.assertIn("interface contract", c_issues[0]["message"].lower())
+
+    def test_battery_pack_review_round3_variants(self) -> None:
+        def edge_project(pack_item, pack_spec, motor_spec, qty=1, contracts=None, extra_bom=None):
+            proj = make_synthetic_complete_project()
+            proj.category = "cordless power tool"
+            proj.enclosure = EnclosureDimensions(width_mm=300.0, depth_mm=250.0, height_mm=250.0, wall_mm=2.0)
+            bom = [
+                BOMItem("Power", pack_item, pack_spec, qty, 85.0, 32.0, part_code="P01"),
+                BOMItem("Drivetrain", "Brushless Motor", motor_spec, 1, 60.0, 22.0, part_code="P02"),
+            ]
+            if extra_bom:
+                bom += extra_bom
+            proj.bom = bom
+            proj.interface_contracts = contracts or []
+            proj.fmea_items = []
+            return proj
+
+        def declared(pack_item, pack_spec, motor_spec="14.8V DC (100W) brushless motor", qty=1):
+            proj = edge_project(pack_item, pack_spec, motor_spec, qty)
+            return proj, run_physical_sanity_checks(proj)["battery_pack"][0]
+
+        # 1. Primary-cell codes, non-lithium chemistries, and accessory head
+        # nouns are not lithium packs.
+        for name, spec in [
+            ("LR6 AA Battery", "1.5V AA battery"),
+            ("Zinc Carbon Battery Pack", "12V zinc carbon battery pack"),
+            ("Li-ion Battery Pack Strap", "hook-and-loop strap"),
+            ("Battery Warning Label", "adhesive pack warning label"),
+        ]:
+            proj = edge_project(name, spec, "12V DC (50W) brushless motor")
+            self.assertEqual(check_battery_pack(proj), [], name)
+
+        # 2. Further negated protection wording, including a standalone
+        # negated BMS board line.
+        for suffix in ["BMS lacks protection", "BMS board for pack, not fitted"]:
+            proj = edge_project(
+                "Li-ion Battery Pack 4S",
+                f"14.8V, 10Ah, 148Wh, continuous discharge 2C, {suffix}",
+                "14.8V DC (100W) brushless motor",
+            )
+            issues = [i for i in check_battery_pack(proj) if i["check"] == "battery_protection_missing"]
+            self.assertEqual(len(issues), 1, suffix)
+        proj = edge_project(
+            "Li-ion Battery Pack 4S",
+            "14.8V, 10Ah, 148Wh, continuous discharge 2C",
+            "14.8V DC (100W) brushless motor",
+            extra_bom=[BOMItem("Power", "BMS board", "BMS board for pack, not fitted", 1, 10.0, 5.0, part_code="P03")],
+        )
+        issues = [i for i in check_battery_pack(proj) if i["check"] == "battery_protection_missing"]
+        self.assertEqual(len(issues), 1)
+
+        # 3. A genuine rating after a temperature mention still parses.
+        for spec, expected in [
+            ("14.8V, 10Ah, 148Wh, continuous discharge current at 25C ambient: 2C, BMS fitted", 2.0),
+            ("14.8V, 10Ah, 148Wh, continuous discharge (25C ambient) 2C, BMS fitted", 2.0),
+        ]:
+            _, pack = declared("Li-ion Battery Pack 4S", spec)
+            self.assertEqual(pack["declared_continuous_c"], expected, spec)
+
+        # 4. Series inference for rows not named "cells", and cell counts
+        # stated in the spec or as an item-name suffix.
+        _, pack = declared(
+            "18650 Li-ion Batteries",
+            "14.8V, 2600mAh, 38.48Wh, continuous discharge 2C, BMS fitted",
+            "14.8V DC (20W) brushless motor",
+            qty=4,
+        )
+        self.assertAlmostEqual(pack["capacity_ah"], 2.6, places=3)
+        self.assertAlmostEqual(pack["energy_wh"], 38.48, places=2)
+        _, pack = declared(
+            "18650 Li-ion Cells",
+            "3.7V, 2600mAh each, 4 cells, continuous discharge 2C, BMS fitted",
+            "3.7V DC (20W) brushless motor",
+        )
+        self.assertAlmostEqual(pack["capacity_ah"], 10.4, places=3)
+        _, pack = declared(
+            "18650 Li-ion Cells - 4 pack",
+            "3.7V, 2600mAh, continuous discharge 2C, BMS fitted",
+            "3.7V DC (20W) brushless motor",
+        )
+        self.assertAlmostEqual(pack["capacity_ah"], 10.4, places=3)
+
+    def test_battery_pack_review_round4_variants(self) -> None:
+        from phyre.models import InterfaceContract
+
+        def edge_project(pack_item, pack_spec, motor_spec, qty=1, contracts=None):
+            proj = make_synthetic_complete_project()
+            proj.category = "cordless power tool"
+            proj.enclosure = EnclosureDimensions(width_mm=300.0, depth_mm=250.0, height_mm=250.0, wall_mm=2.0)
+            proj.bom = [
+                BOMItem("Power", pack_item, pack_spec, qty, 85.0, 32.0, part_code="P01"),
+                BOMItem("Drivetrain", "Brushless Motor", motor_spec, 1, 60.0, 22.0, part_code="P02"),
+            ]
+            proj.interface_contracts = contracts or []
+            proj.fmea_items = []
+            return proj
+
+        def declared(pack_item, pack_spec, motor_spec="14.8V DC (100W) brushless motor", qty=1):
+            proj = edge_project(pack_item, pack_spec, motor_spec, qty)
+            return proj, run_physical_sanity_checks(proj)["battery_pack"][0]
+
+        # 1. Primary sizes, electrical accessories, dummy cells, and
+        # accessory-first ("Strap for ...") names are not packs; a real pack
+        # whose specification merely mentions a charger/cable/alkaline
+        # replacement, and a pouch cell, stay packs.
+        for name, spec in [
+            ("D Cell Battery", "1.5V D cell"),
+            ("Battery Disconnect Switch", "250A disconnect"),
+            ("Battery Isolator", "dual-battery isolator"),
+            ("Battery Monitoring Shunt", "50A shunt"),
+            ("Battery Pack Frame", "aluminium frame"),
+            ("Dummy 18650 Battery", "dummy cell for spacing"),
+            ("Strap for Li-ion Battery Pack", "hook-and-loop strap"),
+            ("Label for Battery Pack", "adhesive label"),
+            ("Heat Shrink for Battery Pack", "heat-shrink sleeve"),
+            ("Battery Powered Fan", "12V fan"),
+        ]:
+            proj = edge_project(name, spec, "12V DC (50W) brushless motor")
+            self.assertEqual(check_battery_pack(proj), [], name)
+        for spec in [
+            "14.8V, 10Ah, 148Wh, continuous discharge 2C, external charger sold separately, BMS fitted",
+            "14.8V, 10Ah, 148Wh, continuous discharge 2C, charging cable not included, BMS fitted",
+            "14.8V, 10Ah, 148Wh, continuous discharge 2C, replaces alkaline pack, BMS fitted",
+        ]:
+            _, pack = declared("Li-ion Battery Pack 4S", spec)
+            self.assertEqual(pack["chemistry"], "li_ion", spec)
+        _, pack = declared(
+            "Li-ion Battery Pouch Cell",
+            "3.7V, 2000mAh, BMS fitted",
+            "3.7V DC (20W) brushless motor",
+        )
+        self.assertEqual(pack["chemistry"], "li_ion")
+
+        # 2. Removed / future / planned / protection-less BMS wording is not
+        # evidence; a negated distractor about another part is not either.
+        for suffix in [
+            "BMS removed",
+            "BMS to be fitted later",
+            "BMS pending installation",
+            "BMS planned but not fitted",
+            "BMS planned, not fitted",
+            "BMS does not include protection",
+            "BMS has no protection",
+        ]:
+            proj = edge_project(
+                "Li-ion Battery Pack 4S",
+                f"14.8V, 10Ah, 148Wh, continuous discharge 2C, {suffix}",
+                "14.8V DC (100W) brushless motor",
+            )
+            issues = [i for i in check_battery_pack(proj) if i["check"] == "battery_protection_missing"]
+            self.assertEqual(len(issues), 1, suffix)
+        proj = edge_project(
+            "Li-ion Battery Pack 4S",
+            "14.8V, 10Ah, 148Wh, continuous discharge 2C, BMS fitted, does not include a charger",
+            "14.8V DC (100W) brushless motor",
+        )
+        self.assertEqual(
+            [i for i in check_battery_pack(proj) if i["check"] == "battery_protection_missing"], []
+        )
+
+        # 3. "temperature compensated" modifies a genuine rating; a plain
+        # discharge temperature is still not a rating.
+        _, pack = declared(
+            "18650 Li-ion Cells",
+            "3.7V, 2600mAh, 9.62Wh, continuous discharge temperature compensated 2C, BMS fitted",
+            "3.7V DC (20W) brushless motor",
+            qty=4,
+        )
+        self.assertEqual(pack["declared_continuous_c"], 2.0)
+        _, pack = declared(
+            "Li-ion Battery Pack 4S",
+            "14.8V, 10Ah, 148Wh, continuous discharge temperature 25C, BMS fitted",
+        )
+        self.assertIsNone(pack["declared_continuous_c"])
+
+        # 4. Attached/bare/parallel/topology cell counts, spec-stated counts,
+        # pack totals beyond single-cell plausibility, and SxP scaling.
+        for name, spec, qty in [
+            ("4x18650 Li-ion Cells", "3.7V, 2600mAh, continuous discharge 2C, BMS fitted", 1),
+            ("18650 Li-ion Cells (4)", "3.7V, 2600mAh, continuous discharge 2C, BMS fitted", 1),
+            ("18650 Li-ion Cells 4P", "3.7V, 2600mAh, continuous discharge 2C, BMS fitted", 1),
+            ("18650 Li-ion Cells", "four 18650 cells in parallel, 2600mAh each, continuous discharge 2C, BMS fitted", 1),
+            ("18650 Li-ion Cells", "3.7V, 2600mAh, cells: 4 in parallel, continuous discharge 2C, BMS fitted", 1),
+            ("18650 Li-ion Cells", "3.7V, 2600mAh, 9.62Wh, 1S4P, continuous discharge 2C, BMS fitted", 1),
+        ]:
+            _, pack = declared(name, spec, "3.7V DC (20W) brushless motor", qty=qty)
+            self.assertAlmostEqual(pack["capacity_ah"], 10.4, (name, spec))
+        _, pack = declared(
+            "18650 Pack",
+            "3.7V, 10400mAh, continuous discharge 2C, BMS fitted",
+            "3.7V DC (20W) brushless motor",
+            qty=4,
+        )
+        self.assertAlmostEqual(pack["capacity_ah"], 10.4, places=3)
+        _, pack = declared(
+            "18650 Li-ion Cells 2S2P",
+            "7.4V, 2600mAh, continuous discharge 2C, BMS fitted",
+            "7.4V DC (20W) brushless motor",
+        )
+        self.assertAlmostEqual(pack["capacity_ah"], 5.2, places=3)
+        self.assertAlmostEqual(pack["energy_wh"], 38.48, places=2)
+
+        # 5. Contract currents stated in milliamps convert to amps and use
+        # interface-contract wording, never a "0 W load".
+        contract_proj = edge_project(
+            "Li-ion Battery Pack 4S",
+            "14.8V, 2Ah, 29.6Wh, continuous discharge 1C, BMS fitted",
+            "14.8V DC brushless motor",
+            contracts=[
+                InterfaceContract(
+                    interface_id="IF-BAT-1",
+                    domain="electrical_power",
+                    source_part="P01",
+                    target_part="P02",
+                    source_spec="14.8V DC battery pack",
+                    target_spec="14.8V DC motor input",
+                    max_rating=20000.0,
+                    operating_value=10000.0,
+                    unit="mA",
+                    safety_factor_min=1.25,
+                )
+            ],
+        )
+        c_issues = [i for i in check_battery_pack(contract_proj) if i["check"] == "battery_c_rate_exceeded"]
+        self.assertEqual(len(c_issues), 1)
+        self.assertNotIn("0 W", c_issues[0]["message"])
+        self.assertIn("interface contract", c_issues[0]["message"].lower())
 
 
 if __name__ == "__main__":
