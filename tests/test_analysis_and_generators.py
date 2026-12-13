@@ -15,9 +15,11 @@ from phyre.analysis import (
     calculate_idiot_index,
     run_full_analysis,
 )
+from phyre.demo import make_demo_project
 from phyre.generators import (
     compile_project_artifacts,
     generate_build123d_script,
+    generate_openscad_script,
     render_bom_csv,
     render_cad_starter_script,
     render_dossier_markdown,
@@ -93,6 +95,104 @@ class TestAnalysisAndGenerators(unittest.TestCase):
             idx_html = render_library_index_html(discovered)
             self.assertIn("UNIT-A", idx_html)
             self.assertIn("UNIT-B", idx_html)
+
+    def test_openscad_script_with_geometry_primitives(self) -> None:
+        proj = make_demo_project()
+        scad = generate_openscad_script(proj)
+
+        self.assertIn("width_mm = 180.000;", scad)
+        self.assertIn("depth_mm = 300.000;", scad)
+        self.assertIn("height_mm = 340.000;", scad)
+        self.assertIn("wall_mm = 3.000;", scad)
+        self.assertIn("module enclosure_shell()", scad)
+        self.assertIn("assembly();", scad)
+        for module_id in {p.module_id for p in proj.geometry_primitives}:
+            self.assertIn(f"module {module_id}()", scad)
+            self.assertIn(f"    {module_id}();", scad)
+        self.assertEqual(scad.count("{"), scad.count("}"))
+        self.assertEqual(scad.count("("), scad.count(")"))
+
+    def test_openscad_script_without_geometry_primitives(self) -> None:
+        proj = make_synthetic_complete_project()
+        self.assertEqual(proj.geometry_primitives, [])
+        scad = generate_openscad_script(proj)
+
+        self.assertIn("width_mm = 200.000;", scad)
+        self.assertIn("depth_mm = 350.000;", scad)
+        self.assertIn("height_mm = 360.000;", scad)
+        self.assertIn("wall_mm = 3.200;", scad)
+        self.assertIn("module enclosure_shell()", scad)
+        self.assertIn("difference()", scad)
+        self.assertIn("assembly();", scad)
+        self.assertEqual(scad.count("{"), scad.count("}"))
+        self.assertEqual(scad.count("("), scad.count(")"))
+
+    def test_openscad_tilt_matches_viewer_convention(self) -> None:
+        proj = make_synthetic_complete_project()
+        proj.geometry_primitives = [
+            SolidPrimitive(
+                label="Synthetic Tilted Box",
+                shape="box",
+                z_mm=12.0,
+                sx_mm=10.0,
+                sy_mm=10.0,
+                sz_mm=10.0,
+                tilt_x_deg=15.0,
+                module_id="M1",
+            ),
+        ]
+        scad = generate_openscad_script(proj)
+
+        # Project +Z maps to OpenSCAD -Y, so the project's positive "front up"
+        # pitch must be emitted as a negative OpenSCAD X rotation.
+        self.assertIn("rotate([-15.000, 0, 0])", scad)
+        self.assertNotIn("rotate([15.000, 0, 0])", scad)
+        self.assertIn("translate([0.000, -12.000,", scad)
+
+    def test_openscad_assembly_uses_enclosure_shell_only_as_fallback(self) -> None:
+        proj = make_demo_project()
+        self.assertTrue(proj.geometry_primitives)
+        scad = generate_openscad_script(proj)
+        assembly_block = scad.split("module assembly() {", 1)[1]
+        self.assertNotIn("enclosure_shell();", assembly_block)
+
+        fallback = make_synthetic_complete_project()
+        self.assertEqual(fallback.geometry_primitives, [])
+        fallback_scad = generate_openscad_script(fallback)
+        fallback_assembly = fallback_scad.split("module assembly() {", 1)[1]
+        self.assertIn("enclosure_shell();", fallback_assembly)
+
+    def test_openscad_reserves_builtin_module_names(self) -> None:
+        proj = make_synthetic_complete_project()
+        proj.geometry_primitives = [
+            SolidPrimitive(label="Synthetic Shell Collision", module_id="enclosure_shell"),
+            SolidPrimitive(label="Synthetic Assembly Collision", module_id="assembly"),
+        ]
+        scad = generate_openscad_script(proj)
+
+        self.assertIn("module enclosure_shell_2()", scad)
+        self.assertIn("module assembly_2()", scad)
+        self.assertIn("    enclosure_shell_2();", scad)
+        self.assertIn("    assembly_2();", scad)
+        self.assertEqual(scad.count("module enclosure_shell()"), 1)
+        self.assertEqual(scad.count("module assembly()"), 1)
+
+    def test_openscad_clamps_wall_for_thin_enclosure(self) -> None:
+        proj = make_synthetic_complete_project()
+        proj.enclosure.width_mm = 10.0
+        proj.enclosure.depth_mm = 8.0
+        proj.enclosure.wall_mm = 50.0
+        scad = generate_openscad_script(proj)
+
+        wall_line = next(line for line in scad.splitlines() if line.startswith("wall_mm = "))
+        wall = float(wall_line.split("=", 1)[1].strip(" ;"))
+        self.assertEqual(wall, 3.5)
+        self.assertGreaterEqual(10.0 - 2.0 * wall, 0.0)
+        self.assertGreaterEqual(8.0 - 2.0 * wall, 0.0)
+
+        proj.enclosure.wall_mm = -2.0
+        negative_scad = generate_openscad_script(proj)
+        self.assertIn("wall_mm = 0.000;", negative_scad)
 
     def test_build123d_script_from_geometry_primitives(self) -> None:
         proj = make_synthetic_complete_project()
