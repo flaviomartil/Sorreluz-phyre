@@ -172,6 +172,7 @@ def audit_engine_gaps(project: PhysicalProject, workspace: Path | None = None) -
         r
         for r in wiring
         if any(k in r["component"].lower() for k in ("controller", "esp32", "mcu", "pcba", "main board"))
+        and r["role"] not in ("controller", "switch")
         and "microcontroller" not in r["signal_interface"].lower()
     ]
     if misclassified_ctrl:

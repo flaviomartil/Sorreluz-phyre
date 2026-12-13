@@ -20,11 +20,12 @@ from phyre.generators import (
     compile_project_artifacts,
     generate_build123d_script,
     generate_openscad_script,
+    generate_skidl_script,
     render_bom_csv,
     render_cad_starter_script,
     render_dossier_markdown,
 )
-from phyre.models import BOMItem, RawMaterialItem, SolidPrimitive
+from phyre.models import BOMItem, InterfaceContract, RawMaterialItem, SolidPrimitive
 from phyre.web_ui import discover_projects, render_library_index_html
 
 
@@ -274,6 +275,129 @@ class TestAnalysisAndGenerators(unittest.TestCase):
         self.assertIn("height_mm: float = 360.0", src)
         self.assertIn("wall_mm: float = 3.2", src)
         self.assertIn("outer - cavity", src)
+
+
+    def test_skidl_starter_netlist_maps_power_controls_and_parses_without_skidl(self) -> None:
+        proj = make_synthetic_complete_project()
+        proj.bom[0].part_code = "P01"
+        proj.bom[1].part_code = "C01"
+        proj.interface_contracts = [
+            InterfaceContract(
+                interface_id="IF-01",
+                domain="electrical_power",
+                source_part="P01",
+                target_part="C01",
+                source_spec="24V DC 2.5A",
+                target_spec="24V DC input rail",
+                max_rating=60.0,
+                operating_value=42.0,
+                unit="W",
+                safety_factor_min=1.25,
+            ),
+            InterfaceContract(
+                interface_id="IF-02",
+                domain="electrical_signal",
+                source_part="C01",
+                target_part="P01",
+                source_spec="3.3V DC GPIO 16 PWM gate",
+                target_spec="3.3V DC PWM input",
+                max_rating=0.02,
+                operating_value=0.005,
+                unit="A",
+                safety_factor_min=1.5,
+            ),
+        ]
+
+        src = generate_skidl_script(proj)
+        ast.parse(src)
+        self.assertIn("from skidl import", src)
+        self.assertIn("generate_netlist", src)
+        self.assertIn('Net("GND")', src)
+        self.assertIn('Net("VIN")', src)
+        self.assertIn('Net("3V3")', src)
+        self.assertIn("GPIO_16", src)
+        self.assertIn("Load driver", src)
+        self.assertIn("IF-01 [PASS]", src)
+        self.assertIn("IF-02 [PASS]", src)
+        self.assertIn("P01", src)
+        self.assertIn("C01", src)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            artifacts = compile_project_artifacts(proj, tmp)
+            self.assertIn("skidl_starter_py", artifacts)
+            saved = Path(artifacts["skidl_starter_py"]).read_text(encoding="utf-8")
+            ast.parse(saved)
+            self.assertIn("from skidl import", saved)
+
+    def test_skidl_power_input_is_not_shorted_and_connections_are_unique(self) -> None:
+        from phyre.demo import make_demo_project
+
+        src = generate_skidl_script(make_demo_project())
+        ast.parse(src)
+        self.assertIn('P01["VIN"] += NET_PWR_IN', src)
+        self.assertIn('P01["VOUT"] += NET_VIN', src)
+        self.assertNotIn('P01["VIN"] += NET_VIN', src)
+        self.assertEqual(src.count('P01["VOUT"] += NET_VIN'), 1)
+        self.assertEqual(src.count('P02["VIN"] += NET_VIN'), 1)
+
+    def test_skidl_escapes_hostile_text_and_dedupes_reserved_net_names(self) -> None:
+        proj = make_synthetic_complete_project()
+        proj.target_product_name = 'SYNTH """ UNIT\nNAME'
+        proj.bom[0].item = "BLDC\nPump"
+        proj.bom[1].part_code = "C01"
+        proj.interface_contracts = [
+            InterfaceContract(
+                interface_id="I2C_SDA",
+                domain="electrical_signal",
+                source_part="C01",
+                target_part="BLDC\nPump",
+                source_spec="3.3V DC I2C data",
+                target_spec="3.3V DC I2C data input",
+                max_rating=0.02,
+                operating_value=0.005,
+                unit="A",
+                safety_factor_min=1.5,
+            )
+        ]
+
+        src = generate_skidl_script(proj)
+        ast.parse(src)
+        self.assertIn("# BLDC Pump", src)
+        self.assertNotIn('SYNTH """', src)
+        self.assertEqual(src.count('NET_I2C_SDA = Net('), 1)
+        self.assertIn("NET_I2C_SDA_2 = Net('I2C_SDA_2')", src)
+
+    def test_wiring_roles_separate_switch_boards_and_wire_mcu_i2c(self) -> None:
+        from phyre.generators import build_wiring_rows
+
+        proj = make_synthetic_complete_project()
+        proj.bom.append(
+            BOMItem("Electronics", "4-Channel Relay Board", "24V relay module", 1, 10.0, 4.0, part_code="R01")
+        )
+        proj.bom.append(
+            BOMItem("Electronics", "0.96 inch OLED Display", "I2C 128x64 display", 1, 8.0, 3.0, part_code="D01")
+        )
+
+        wiring = build_wiring_rows(proj)
+        by_name = {r["component"]: r for r in wiring}
+        self.assertEqual(by_name["4-Channel Relay Board"]["role"], "switch")
+        self.assertEqual(by_name["0.96 inch OLED Display"]["role"], "ui")
+        self.assertEqual(by_name["Control PCBA"]["role"], "controller")
+
+        src = generate_skidl_script(proj)
+        ast.parse(src)
+        self.assertIn('Control_PCBA["SDA"] += NET_I2C_SDA', src)
+        self.assertIn('Control_PCBA["SCL"] += NET_I2C_SCL', src)
+        self.assertIn('D01["SDA"] += NET_I2C_SDA', src)
+        self.assertIn('R01["CTRL"] +=', src)
+        self.assertNotIn('R01["GPIO', src)
+
+    def test_skidl_parts_are_netlist_ready_and_header_matches_artifact(self) -> None:
+        src = generate_skidl_script(make_synthetic_complete_project())
+        ast.parse(src)
+        self.assertNotIn("dest=TEMPLATE", src)
+        self.assertIn("python skidl_starter.py", src)
+        self.assertIn(".create_pins(", src)
 
 
 if __name__ == "__main__":

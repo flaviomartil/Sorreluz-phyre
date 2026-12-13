@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import csv
 import io
+import keyword
 import re
 from pathlib import Path
 
 from .analysis import run_full_analysis
+from .engineering import evaluate_interface_contracts
 from .models import PhysicalProject
 from .pipeline import evaluate_stage_gates
 from .retrospective import load_learned_wiring_hints, run_retrospective
@@ -1036,12 +1038,12 @@ def build_wiring_rows(project: PhysicalProject) -> list[dict[str, str]]:
             sig = "Regulated Logic Power Rail for Controller and Sensors"
             role = "power"
         elif _has_word(name_low, "esp32", "stm32", "rp2040", "mcu", "controller", "microcontroller", "pcba", "main board", "driver board", "carrier board", "mosfet", "relay", "power driver", "switch board", "distribution hub", "fan hub", "pwm hub"):
-            is_central_mcu = _has_word(name_low, "esp32", "stm32", "rp2040", "mcu", "microcontroller", "main control", "main board", "pcba")
+            is_central_mcu = _has_word(name_low, "esp32", "stm32", "rp2040", "mcu", "microcontroller", "main control")
             is_standalone_switch = _has_word(name_low, "mosfet", "relay", "power driver", "switch board", "distribution hub", "fan hub", "pwm hub") and not is_central_mcu
             rail = "Main Direct-Current Bus + 3.3V Logic Gate" if is_standalone_switch else "3.3-Volt Regulated"
             pin = "MCU Gate -> 24V Load" if is_standalone_switch else "MCU Core"
             sig = "Off-the-Shelf Power Switch / MOSFET Driver Stage" if is_standalone_switch else "Central Microcontroller Board (3.3V / 5V / GND)"
-            role = "controller"
+            role = "switch" if is_standalone_switch else "controller"
         elif _has_word(name_low, "microswitch", "interlock", "limit switch", "safety switch", "sensor", "probe", "tds", "pm2.5", "voc", "optical", "float", "load cell", "flow meter", "flow sensor", "pressure sensor", "pressure transducer", "pressure switch", "thermistor", "thermocouple", "temp sensor") or _has_word(text, "microswitch", "interlock", "limit switch"):
             gpio = sensor_pins[sen_idx % len(sensor_pins)]
             sen_idx += 1
@@ -1102,6 +1104,290 @@ def render_wiring_guide_csv(project: PhysicalProject) -> str:
             [r["component"], r["subsystem"], r["power_rail"], r["pin"], r["signal_interface"], r["notes"]]
         )
     return buf.getvalue()
+
+
+def _sanitize_py_ident(raw: str, prefix: str = "PART") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", raw).strip("_")
+    if not cleaned:
+        cleaned = prefix
+    if cleaned[0].isdigit() or keyword.iskeyword(cleaned):
+        cleaned = f"{prefix}_{cleaned}"
+    return cleaned[:40]
+
+
+def _one_line(raw: object) -> str:
+    """Collapse arbitrary text into a single line safe for comments and docstrings."""
+    return " ".join(str(raw).split())
+
+
+def generate_skidl_script(project: PhysicalProject) -> str:
+    """Compile the BOM and electrical interface contracts into a starter SKiDL netlist script.
+
+    The returned Python source is syntax-valid without importing the optional ``skidl``
+    package, so it can be AST-checked in core CI. It maps validated power rails, MCU
+    control lines, and load drivers from the Stage 6 wiring model.
+    """
+    wiring = build_wiring_rows(project)
+    bom_by_item = {b.item: b for b in project.bom}
+    _, ic_summaries = evaluate_interface_contracts(project)
+    status_by_id = {s["interface_id"]: s for s in ic_summaries}
+
+    net_lines: list[str] = [
+        'NET_GND = Net("GND")',
+        'NET_VIN = Net("VIN")',
+        'NET_PWR_IN = Net("PWR_IN")',
+        'NET_5V = Net("5V")',
+        'NET_3V3 = Net("3V3")',
+        'NET_I2C_SDA = Net("I2C_SDA")',
+        'NET_I2C_SCL = Net("I2C_SCL")',
+    ]
+    used_net_names = {
+        "GND", "VIN", "PWR_IN", "5V", "3V3", "I2C_SDA", "I2C_SCL",
+        "NET_GND", "NET_VIN", "NET_PWR_IN", "NET_5V", "NET_3V3", "NET_I2C_SDA", "NET_I2C_SCL",
+    }
+    reserved = set(used_net_names)
+
+    def register_net(base_label: str) -> tuple[str, str]:
+        """Return a unique (net name, Python variable) pair, avoiding reserved names."""
+        label = base_label
+        suffix = 2
+        while label in used_net_names or f"NET_{label}" in used_net_names:
+            label = f"{base_label}_{suffix}"
+            suffix += 1
+        used_net_names.add(label)
+        used_net_names.add(f"NET_{label}")
+        return label, f"NET_{label}"
+
+    part_lines: list[str] = []
+    alias_to_var: dict[str, str] = {}
+    part_var_by_item: dict[str, str] = {}
+
+    def register_part(aliases: list[str], preferred: str, name: str, spec: str, note: str) -> str:
+        for alias in aliases:
+            if alias and alias in alias_to_var:
+                return alias_to_var[alias]
+        base = _sanitize_py_ident(preferred or name, "PART")
+        var = base
+        suffix = 2
+        while var in reserved:
+            var = f"{base}_{suffix}"
+            suffix += 1
+        reserved.add(var)
+        value = _one_line(spec)
+        part_lines.append(
+            f'{var} = Part(tool=SKIDL, name={_sanitize_py_ident(name, "PART")!r}, '
+            f"value={value!r}, footprint=\"\")  # {_one_line(note)}"
+        )
+        for alias in aliases:
+            if alias:
+                alias_to_var[alias] = var
+        return var
+
+    control_rows: list[tuple[dict[str, str], str, str]] = []
+    for row in wiring:
+        bom = bom_by_item.get(row["component"])
+        aliases = [row["component"]]
+        preferred = row["component"]
+        if bom is not None:
+            aliases.append(bom.part_code)
+            if bom.part_code:
+                preferred = bom.part_code
+        var = register_part(aliases, preferred, row["component"], row.get("notes", ""), row["component"])
+        part_var_by_item[row["component"]] = var
+        if row["role"] in ("actuator", "sensor", "switch"):
+            control_rows.append((row, var, row["pin"]))
+
+    control_net_lines: list[str] = []
+    control_net_by_label: dict[str, str] = {}
+    control_var_by_item: dict[str, str] = {}
+    for row, var, pin_text in control_rows:
+        gpio_match = re.search(r"GPIO\s+(\d+)", pin_text)
+        if gpio_match:
+            label = f"GPIO_{gpio_match.group(1)}"
+        else:
+            label = f"CTRL_{_sanitize_py_ident(row['component'], 'SIGNAL')}"
+        if label not in control_net_by_label:
+            net_label, net_var = register_net(label)
+            control_net_by_label[label] = net_var
+            control_net_lines.append(f'{net_var} = Net({net_label!r})')
+        control_var_by_item[row["component"]] = control_net_by_label[label]
+
+    has_other = any(row["role"] == "other" for row in wiring)
+    tbd_net = ""
+    if has_other:
+        tbd_label, tbd_net = register_net("TBD")
+        control_net_lines.append(f'{tbd_net} = Net({tbd_label!r})')
+
+    connection_lines: list[str] = []
+    driver_lines: list[str] = []
+    seen_connections: set[str] = set()
+    pins_by_var: dict[str, list[str]] = {}
+
+    def connect(var: str, pin: str, net_var: str, comment: str = "") -> None:
+        """Append one unique pin-to-net connection and record the pin for creation."""
+        line = f'{var}["{pin}"] += {net_var}{comment}'
+        if line in seen_connections:
+            return
+        seen_connections.add(line)
+        pins = pins_by_var.setdefault(var, [])
+        if pin not in pins:
+            pins.append(pin)
+        connection_lines.append(line)
+
+    has_ui = any(row["role"] == "ui" for row in wiring)
+    for row in wiring:
+        var = part_var_by_item[row["component"]]
+        role = row["role"]
+        rail_text = f"{row.get('power_rail', '')} {row.get('pin', '')}".lower()
+        if role == "power":
+            connect(var, "GND", "NET_GND")
+            if any(k in rail_text for k in ("step-down", "step down", "buck", "regulator", "5v out", "5-volt")):
+                connect(var, "VIN", "NET_VIN")
+                connect(var, "VOUT", "NET_5V")
+            else:
+                connect(var, "VIN", "NET_PWR_IN")
+                connect(var, "VOUT", "NET_VIN")
+        elif role == "controller":
+            connect(var, "VCC", "NET_3V3")
+            connect(var, "GND", "NET_GND")
+            if has_ui:
+                connect(var, "SDA", "NET_I2C_SDA")
+                connect(var, "SCL", "NET_I2C_SCL")
+            for label, net_var in control_net_by_label.items():
+                connect(var, label, net_var)
+        elif role == "switch":
+            control_net = control_var_by_item[row["component"]]
+            connect(var, "VIN", "NET_VIN")
+            connect(var, "GND", "NET_GND")
+            connect(var, "CTRL", control_net)
+            driver_lines.append(
+                f"# Power switch: {control_net} drives the {_one_line(row['component'])} gate."
+            )
+        elif role == "actuator":
+            control_net = control_var_by_item[row["component"]]
+            connect(var, "VIN", "NET_VIN")
+            connect(var, "GND", "NET_GND")
+            connect(var, "CTRL", control_net)
+            driver_lines.append(
+                f"# Load driver: {control_net} drives {_one_line(row['component'])} through a MOSFET/relay stage."
+            )
+        elif role == "sensor":
+            control_net = control_var_by_item[row["component"]]
+            connect(var, "VCC", "NET_3V3")
+            connect(var, "GND", "NET_GND")
+            connect(var, "SIG", control_net)
+        elif role == "ui":
+            connect(var, "VCC", "NET_3V3")
+            connect(var, "GND", "NET_GND")
+            connect(var, "SDA", "NET_I2C_SDA")
+            connect(var, "SCL", "NET_I2C_SCL")
+        else:
+            connect(var, "PIN", tbd_net, "  # TODO: classify this component")
+
+    contract_notes: list[str] = []
+    signal_net_lines: list[str] = []
+
+    def contract_part(ref: str) -> str:
+        if ref in alias_to_var:
+            return alias_to_var[ref]
+        bom = next((b for b in project.bom if b.part_code == ref or b.item == ref), None)
+        name = bom.item if bom else ref
+        spec = bom.specification if bom else ""
+        aliases = [ref, name]
+        if bom is not None and bom.part_code:
+            aliases.append(bom.part_code)
+        return register_part(aliases, bom.part_code if bom else ref, name, spec, name)
+
+    for ic in project.interface_contracts:
+        if ic.domain not in ("electrical_power", "electrical_signal"):
+            continue
+        summary = status_by_id.get(ic.interface_id, {})
+        status = str(summary.get("status", "UNCHECKED"))
+        sf = summary.get("safety_factor")
+        sf_text = f"{sf:.2f}x" if isinstance(sf, (int, float)) else "n/a"
+        contract_notes.append(
+            f"# {_one_line(ic.interface_id)} [{status}] {ic.domain}: "
+            f"{_one_line(ic.source_part)} -> {_one_line(ic.target_part)} | "
+            f"{ic.operating_value:g} {ic.unit} operating / {ic.max_rating:g} {ic.unit} rated "
+            f"(SF {sf_text}, min {ic.safety_factor_min:g}x)"
+        )
+        if status == "FAIL":
+            contract_notes.append(
+                f"# SKIPPED {_one_line(ic.interface_id)}: resolve interface validation errors before fabrication."
+            )
+            continue
+        src_var = contract_part(ic.source_part)
+        tgt_var = contract_part(ic.target_part)
+        if ic.domain == "electrical_power":
+            power_text = f"{ic.source_spec} {ic.target_spec}".lower()
+            if re.search(r"\b3\.3\s*v\b", power_text):
+                power_net = "NET_3V3"
+            elif re.search(r"\b5\s*v\b", power_text):
+                power_net = "NET_5V"
+            else:
+                power_net = "NET_VIN"
+            connect(src_var, "VOUT", power_net)
+            connect(tgt_var, "VIN", power_net)
+        else:
+            base_label = _sanitize_py_ident(ic.interface_id, "IF")
+            net_label, net_var = register_net(base_label)
+            signal_net_lines.append(f'{net_var} = Net({net_label!r})')
+            connect(src_var, "OUT", net_var)
+            connect(tgt_var, "IN", net_var)
+
+    pin_lines: list[str] = []
+    for var, pins in pins_by_var.items():
+        for pin in pins:
+            pin_lines.append(f"{var}.create_pins({pin!r}, None)")
+
+    safe_name = _sanitize_py_ident(project.project_name, "PROJECT").lower()
+    safe_title = _one_line(project.target_product_name).replace('"""', '"') or safe_name
+    all_net_lines = net_lines + control_net_lines + signal_net_lines
+    net_block = "\n".join(all_net_lines)
+    part_block = "\n".join(part_lines) if part_lines else "# No electrical BOM items were classified."
+    pin_block = "\n".join(pin_lines) if pin_lines else "# No component pins were inferred."
+    connection_block = "\n".join(connection_lines) if connection_lines else "# No electrical connections inferred."
+    driver_block = "\n".join(driver_lines) if driver_lines else "# No load drivers inferred."
+    contract_block = "\n".join(contract_notes)
+    if not contract_block:
+        contract_block = "# No electrical interface contracts were declared."
+
+    return f'''"""
+{safe_title} - Starter SKiDL Netlist (bench prototype)
+Generated automatically by PhyRE from the Stage 6 BOM, wiring map, and electrical ICDs.
+
+This is a starter netlist. SKiDL is an optional dependency:
+    pip install skidl
+    python skidl_starter.py
+
+Part names, pin names, and footprints are intentionally generic placeholders.
+Replace Part(tool=SKIDL, name=..., value=..., footprint=...) with real library parts
+and verify every connection against the component datasheets before fabrication.
+"""
+
+from skidl import Part, Net, SKIDL, generate_netlist
+
+# Power, shared signal, and MCU control nets
+{net_block}
+
+# Components
+{part_block}
+
+# Generic placeholder pins for each component
+{pin_block}
+
+# Electrical Interface Control Documents (verified margins)
+{contract_block}
+
+# BOM-derived power rails, MCU control lines, and load drivers
+{connection_block}
+
+# Load driver map
+{driver_block}
+
+if __name__ == "__main__":
+    generate_netlist(file_="{safe_name}.net")
+'''
 
 
 def _sanitize_cpp_ident(raw: str, prefix: str = "PIN") -> str:
@@ -1300,7 +1586,7 @@ def compile_project_artifacts(
     project: PhysicalProject,
     output_dir: str | Path,
 ) -> dict[str, str]:
-    """Write compiled Dossier Markdown, BOM CSV, CadQuery/OpenSCAD starters, wiring guide, firmware starter, HTML manual, and self-improvement audit."""
+    """Write compiled Dossier Markdown, BOM CSV, CadQuery/OpenSCAD starters, wiring guide, firmware starter, SKiDL netlist, HTML manual, and self-improvement audit."""
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -1310,6 +1596,7 @@ def compile_project_artifacts(
     scad_path = out / "enclosure_starter.scad"
     wiring_path = out / "wiring_guide.csv"
     firmware_path = out / "firmware_starter.cpp"
+    skidl_path = out / "skidl_starter.py"
     dashboard_path = out / "dashboard.html"
 
     from .web_ui import export_dashboard_html
@@ -1320,6 +1607,7 @@ def compile_project_artifacts(
     scad_path.write_text(generate_openscad_script(project), encoding="utf-8")
     wiring_path.write_text(render_wiring_guide_csv(project), encoding="utf-8")
     firmware_path.write_text(render_firmware_starter_cpp(project), encoding="utf-8")
+    skidl_path.write_text(generate_skidl_script(project), encoding="utf-8")
     export_dashboard_html(project, dashboard_path)
     retro = run_retrospective(project, workspace=out, persist_learning=False)
 
@@ -1330,6 +1618,7 @@ def compile_project_artifacts(
         "enclosure_scad": str(scad_path),
         "wiring_guide_csv": str(wiring_path),
         "firmware_starter_cpp": str(firmware_path),
+        "skidl_starter_py": str(skidl_path),
         "dashboard_html": str(dashboard_path),
         "engine_improvements_md": str(retro["report_md"]),
     }

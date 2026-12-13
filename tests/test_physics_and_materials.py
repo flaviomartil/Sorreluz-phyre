@@ -697,7 +697,7 @@ class TestPhysicsAndMaterials(unittest.TestCase):
         rows = build_wiring_rows(proj)
         by_name = {r["component"]: r for r in rows}
         self.assertEqual(by_name["140mm High-Static-Pressure PWM Axial Fan"]["role"], "actuator")
-        self.assertEqual(by_name["8-Channel 12V PWM Distribution Hub & Switch Board"]["role"], "controller")
+        self.assertEqual(by_name["8-Channel 12V PWM Distribution Hub & Switch Board"]["role"], "switch")
         self.assertNotEqual(by_name["8-Channel 12V PWM Distribution Hub & Switch Board"]["pin"], "TBD")
         self.assertNotIn("140mm Metal Wire Finger Guard", by_name)
 
