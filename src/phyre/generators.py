@@ -605,6 +605,127 @@ if __name__ == "__main__":
 '''
 
 
+def _sanitize_scad_ident(raw: str, prefix: str = "MODULE") -> str:
+    """Convert an arbitrary label into a valid OpenSCAD identifier."""
+    cleaned = re.sub(r"[^A-Za-z0-9_]+", "_", raw).strip("_")
+    if not cleaned:
+        cleaned = prefix
+    if cleaned[0].isdigit():
+        cleaned = f"{prefix}_{cleaned}"
+    return cleaned
+
+
+def generate_openscad_script(project: PhysicalProject) -> str:
+    """Generate a standalone parametric OpenSCAD enclosure script.
+
+    Exposes width_mm, depth_mm, height_mm, and wall_mm as top-level parameters and
+    groups every geometry primitive into an OpenSCAD module block keyed by module_id.
+    The script uses only plain OpenSCAD, so it opens without any Python CAD kernel.
+    """
+    enc = project.enclosure
+    w, d, h, wall = (
+        float(enc.width_mm),
+        float(enc.depth_mm),
+        float(enc.height_mm),
+        float(enc.wall_mm),
+    )
+    # Clamp wall so the inner cavity never has negative dimensions
+    wall = max(0.0, min(wall, (w - 1.0) / 2.0, (d - 1.0) / 2.0))
+    safe_name = _sanitize_scad_ident(project.project_name, "project")
+    notes = " ".join((enc.notes or "Clean-room parametric envelope.").splitlines())
+    h2 = h / 2.0
+
+    grouped: dict[str, list[str]] = {}
+    module_names: dict[str, str] = {}
+    used_names: set[str] = set()
+    used_names.update({"enclosure_shell", "assembly"})
+    for p in project.geometry_primitives:
+        module_id = (p.module_id or "M1").strip() or "M1"
+        if module_id not in module_names:
+            base = _sanitize_scad_ident(module_id, "MODULE")
+            name = base
+            suffix = 2
+            while name in used_names:
+                name = f"{base}_{suffix}"
+                suffix += 1
+            used_names.add(name)
+            module_names[module_id] = name
+            grouped[module_id] = []
+
+        label = " ".join(p.label.splitlines()).replace("*/", "* /")
+        x = float(p.x_mm)
+        z = -float(p.z_mm)
+        y = float(p.y_mm) + h2
+        sx = max(1.0, float(p.sx_mm))
+        sy = max(1.0, float(p.sy_mm))
+        sz = max(1.0, float(p.sz_mm))
+        tilt = -float(p.tilt_x_deg)
+        lines = [f"    // {label}"]
+        if (p.shape or "box").lower() == "cylinder":
+            axis = (p.axis or "y").lower()
+            axis_rot = {"x": "rotate([0, 90, 0])", "z": "rotate([90, 0, 0])"}.get(axis, "")
+            lines.append(f"    translate([{x:.3f}, {z:.3f}, {y:.3f}])")
+            if abs(tilt) > 1e-9:
+                lines.append(f"        rotate([{tilt:.3f}, 0, 0])")
+            if axis_rot:
+                lines.append(f"        {axis_rot}")
+            lines.append(
+                f"        cylinder(h = {sy:.3f}, d = {sx:.3f}, center = true);"
+            )
+        else:
+            lines.append(f"    translate([{x:.3f}, {z:.3f}, {y:.3f}])")
+            if abs(tilt) > 1e-9:
+                lines.append(f"        rotate([{tilt:.3f}, 0, 0])")
+            lines.append(f"        cube([{sx:.3f}, {sz:.3f}, {sy:.3f}], center = true);")
+        grouped[module_id].append("\n".join(lines))
+
+    module_blocks: list[str] = []
+    for module_id, body in grouped.items():
+        module_blocks.append(
+            f"module {module_names[module_id]}() {{\n" + "\n".join(body) + "\n}\n"
+        )
+    modules_source = "\n".join(module_blocks)
+    module_calls = "\n".join(
+        f"    {module_names[module_id]}();" for module_id in grouped
+    )
+
+    assembly_body = module_calls if project.geometry_primitives else "    enclosure_shell();"
+
+    return f"""// {project.target_product_name} - Parametric OpenSCAD Enclosure ({safe_name})
+// Generated automatically by PhyRE (PHYsical Reverse Engineering Engine).
+//
+// Envelope: {w:.1f} mm (W) x {d:.1f} mm (D) x {h:.1f} mm (H)
+// Wall thickness: {wall:.1f} mm
+// Build goal: {project.build_goal}
+// Notes: {notes}
+//
+// Open this file in OpenSCAD and edit the parameters below. No Python CAD
+// kernel or additional library is required.
+
+width_mm = {w:.3f};
+depth_mm = {d:.3f};
+height_mm = {h:.3f};
+wall_mm = {wall:.3f};
+
+$fn = 48;
+
+module enclosure_shell() {{
+    difference() {{
+        translate([-width_mm / 2.0, -depth_mm / 2.0, 0.0])
+            cube([width_mm, depth_mm, height_mm], center = false);
+        translate([-width_mm / 2.0 + wall_mm, -depth_mm / 2.0 + wall_mm, wall_mm])
+            cube([max(0.1, width_mm - 2.0 * wall_mm), max(0.1, depth_mm - 2.0 * wall_mm), height_mm], center = false);
+    }}
+}}
+
+{modules_source}module assembly() {{
+{assembly_body}
+}}
+
+assembly();
+"""
+
+
 def generate_build123d_script(project: PhysicalProject) -> str:
     """Generate a parametric build123d script from the project's geometry primitives or enclosure.
 
@@ -1179,13 +1300,14 @@ def compile_project_artifacts(
     project: PhysicalProject,
     output_dir: str | Path,
 ) -> dict[str, str]:
-    """Write compiled Dossier Markdown, BOM CSV, CadQuery starter, wiring guide, firmware starter, HTML manual, and self-improvement audit."""
+    """Write compiled Dossier Markdown, BOM CSV, CadQuery/OpenSCAD starters, wiring guide, firmware starter, HTML manual, and self-improvement audit."""
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
     dossier_path = out / "DOSSIER.md"
     bom_path = out / "bom_should_cost.csv"
     cad_path = out / "cad_starter.py"
+    scad_path = out / "enclosure_starter.scad"
     wiring_path = out / "wiring_guide.csv"
     firmware_path = out / "firmware_starter.cpp"
     dashboard_path = out / "dashboard.html"
@@ -1195,6 +1317,7 @@ def compile_project_artifacts(
     dossier_path.write_text(render_dossier_markdown(project), encoding="utf-8")
     bom_path.write_text(render_bom_csv(project), encoding="utf-8")
     cad_path.write_text(render_cad_starter_script(project), encoding="utf-8")
+    scad_path.write_text(generate_openscad_script(project), encoding="utf-8")
     wiring_path.write_text(render_wiring_guide_csv(project), encoding="utf-8")
     firmware_path.write_text(render_firmware_starter_cpp(project), encoding="utf-8")
     export_dashboard_html(project, dashboard_path)
@@ -1204,6 +1327,7 @@ def compile_project_artifacts(
         "dossier_md": str(dossier_path),
         "bom_csv": str(bom_path),
         "cad_starter_py": str(cad_path),
+        "enclosure_scad": str(scad_path),
         "wiring_guide_csv": str(wiring_path),
         "firmware_starter_cpp": str(firmware_path),
         "dashboard_html": str(dashboard_path),
