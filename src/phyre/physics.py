@@ -915,6 +915,7 @@ _BATTERY_CELL_HINTS = ("18650", "21700", "26650", "32700", "14500", "18350", "18
 _BATTERY_NON_LITHIUM_HINTS = (
     "lead-acid", "lead acid", "sealed acid", "agm battery", "nicd", "ni-cd",
     "ni-mh", "nimh", "nickel-metal", "nickel metal", "nickel-cadmium", "alkaline",
+    "zinc-carbon", "zinc carbon",
 )
 _BATTERY_MANAGEMENT_HINTS = (
     "battery management", "bms board", "bms module", "bms pcb",
@@ -950,7 +951,21 @@ _BATTERY_NON_PACK_ITEM_HINTS = (
     "battery eliminator", "dummy battery", "battery shield", "battery band",
     "spacer for", "carrying case",
 )
-_BATTERY_PRIMARY_CODE_RE = re.compile(r"\b(?:cr|br)\d{4}\b|\ber\d{4,5}\b|\b(?:lr|sr)\d{2,4}\b")
+_BATTERY_PRIMARY_CODE_RE = re.compile(r"\b(?:cr|br)\d{3,4}[a-z]?\b|\ber\d{4,5}\b|\b(?:lr|sr)\d{1,4}\b")
+# Accessory head nouns: an item whose final word is one of these and which
+# mentions a battery/cell earlier is an accessory, not the pack itself
+# ("Li-ion Battery Pack Strap", "Battery Warning Label").
+_BATTERY_ACCESSORY_TRAILING_NOUNS = frozenset({
+    "strap", "label", "sticker", "datasheet", "manual", "sleeve", "wrap",
+    "shrink", "tube", "band", "clip", "clips", "ring", "holder", "case",
+    "tray", "box", "stand", "rack", "dock", "cradle", "adapter", "connector",
+    "terminal", "terminals", "contact", "contacts", "socket", "spacer",
+    "insulator", "retainer", "bracket", "mount", "carrier", "sled", "pouch",
+    "bag", "bin", "lid", "cover", "door", "housing", "enclosure",
+    "compartment", "jig", "fixture", "tester", "analyzer", "analyser",
+    "meter", "checker", "discharger", "balancer", "equalizer", "equaliser",
+    "welder", "eliminator", "shield",
+})
 _BATTERY_PROTECTION_TOKENS = (
     "bms", "battery management", "protection circuit", "protection board",
     "protection pcb", "pcm board", "protected cell", "overcharge protection",
@@ -969,6 +984,14 @@ def _battery_chemistry(text_low: str, item_low: str | None = None) -> str | None
     if any(h in item_scope for h in _BATTERY_NON_PACK_ITEM_HINTS):
         return None
     if _BATTERY_PRIMARY_CODE_RE.search(item_scope):
+        return None
+    item_words = re.findall(r"[a-z]+", item_scope)
+    item_tokens = re.findall(r"[a-z0-9]+", item_scope)
+    if (
+        len(item_words) >= 2
+        and item_words[-1] in _BATTERY_ACCESSORY_TRAILING_NOUNS
+        and any("batter" in w or "cell" in w or w in _BATTERY_CELL_HINTS for w in item_tokens[:-1])
+    ):
         return None
     has_lithium = any(h in text_low for h in _BATTERY_LITHIUM_HINTS) or any(
         h in text_low for h in _BATTERY_CELL_HINTS
@@ -996,16 +1019,16 @@ _BATTERY_NEGATION_BEFORE_RE = re.compile(
 _BATTERY_NEGATION_AFTER_RE = re.compile(
     r"[\s\-(\[\"')\]]*"
     r"(?:(?::|=)[\s\-]*)?"
-    r"(?:(?:board|module|system|pcb|circuit|unit|pack|protection|management|thermal|"
+    r"(?:(?:board|module|system|pcb|circuit|unit|pack|protection|management|thermal|bms|"
     r"cutoff|cut-off|required|needed|optional|but|is|was|are|were|has|have|had|will|would|"
-    r"can|could|be|been|being)\b[\s\-:,()\[\]]*){0,4}"
+    r"can|could|be|been|being|for|to|the|a|an|this|that|monitoring)\b[\s\-:,()\[\]]*){0,5}"
     r"(?:(?:not|never|isn't|isnt|aren't|arent|hasn't|hasnt|haven't|havent|won't|wont|doesn't|doesnt)\b"
     r"(?:\s+(?:yet|currently|presently|still|even)\b)?(?:\s+(?:be|been)\b)?"
     r"(?:\s+(?:yet|currently|presently|still)\b)?\s*"
     r"(?:fitted|installed|included|present|provided|attached|mounted|supplied|equipped|"
     r"required|available|there|on(?:\s+board)?|onboard)\b"
     r"|(?:not|never)\b(?=[\s\-]*[,.;]|[\s\-]*$)"
-    r"|(?:none|missing|absent|omitted|excluded|free|less|lacking|unfitted|uninstalled|unavailable)\b)",
+    r"|(?:none|missing|absent|omitted|excluded|free|less|lacking|lacks|without|unfitted|uninstalled|unavailable)\b)",
     re.IGNORECASE,
 )
 
@@ -1162,6 +1185,10 @@ def _battery_c_candidate_is_temperature(text: str, m: re.Match[str]) -> bool:
     digit_positions = [i for i, ch in enumerate(before_seg) if ch.isdigit()]
     if digit_positions:
         before_seg = before_seg[digit_positions[-1] + 1 :]
+        # Words after a colon following that earlier number belong to this
+        # candidate ("... at 25C ambient: 2C"), not to the earlier quantity.
+        if ":" in before_seg:
+            before_seg = before_seg.split(":")[-1]
     if "°" in before_seg:
         return True
     words = re.findall(r"[a-z]+", before_seg)
@@ -1198,6 +1225,21 @@ def _battery_declared_c_rate(text: str) -> float | None:
                 continue
             if _battery_c_candidate_is_temperature(text, m):
                 continue
+            return round(value, 2)
+    # Fallback for a genuine rating separated from its keyword by a rejected
+    # temperature mention ("continuous discharge (25C ambient) 2C"): accept a
+    # bare '<n>C' candidate in discharge context that is not itself a temp.
+    for m in re.finditer(r"\b(\d+(?:\.\d+)?)\s*C\b", text):
+        value = float(m.group(1))
+        if value > 30.0:
+            continue
+        if _battery_c_candidate_is_temperature(text, m):
+            continue
+        window_before = text[max(0, m.start() - 48) : m.start()].lower()
+        window_after = text[m.end() : m.end() + 24].lower()
+        if re.search(r"\b(?:discharge|drain|continuous|rated|rating)\b", window_before) or re.match(
+            r"\s*(?:continuous|discharge|drain|rated|rating)\b", window_after
+        ):
             return round(value, 2)
     return None
 
@@ -1264,12 +1306,39 @@ def _battery_name_qty(item_low: str) -> int:
     m = re.match(r"\s*(\d+)\s*-\s*(?:pack|cell)\b", item_low)
     if m:
         return int(m.group(1))
+    # Suffix forms anywhere in the name ("18650 Cells - 4 pack", "4-pack cells").
+    m = re.search(r"-\s*(\d{1,2})\s+(?:pack|cells?)\b", item_low)
+    if m and any(h in item_low for h in (*_BATTERY_CELL_HINTS, "cell", "batter")):
+        return int(m.group(1))
+    m = re.search(r"\b(\d{1,2})\s*-\s*(?:pack|cells?)\b", item_low)
+    if m and any(h in item_low for h in (*_BATTERY_CELL_HINTS, "cell", "batter")):
+        return int(m.group(1))
     m = re.search(r"\b(\d+)\s*cells?\s*(?:x|×)\s*(\d+)\b", item_low)
-    if m:
+    if m and int(m.group(1)) <= 32 and int(m.group(2)) <= 32:
         return int(m.group(2))
     m = re.search(r"\bx\s*(\d+)\b", item_low)
-    if m and any(h in item_low for h in (*_BATTERY_CELL_HINTS, "cell")):
+    if m and int(m.group(1)) <= 32 and any(h in item_low for h in (*_BATTERY_CELL_HINTS, "cell")):
         return int(m.group(1))
+    return 1
+
+
+def _battery_spec_qty(text_low: str) -> int:
+    """Cell count stated in the specification itself (e.g. '2600mAh each, 4 cells').
+
+    Only explicit quantity phrasing counts, and a bare '<n> cells' phrase is
+    only trusted when the spec also marks the capacity as per-cell
+    ('each' / 'per cell'), so incidental mentions do not scale a pack total.
+    """
+    m = re.search(r"\b(?:qty|quantity)\s*[:=]?\s*(\d{1,2})\b", text_low)
+    if m:
+        return int(m.group(1))
+    if re.search(r"\beach\b|per[- ]cell|/cell\b", text_low):
+        m = re.search(r"\b(\d{1,2})\s+cells?\b", text_low)
+        if m:
+            return int(m.group(1))
+        m = re.search(r"\b(one|two|three|four|five|six|seven|eight)\s+cells?\b", text_low)
+        if m:
+            return _BATTERY_QTY_WORDS[m.group(1)]
     return 1
 
 
@@ -1292,7 +1361,7 @@ def _battery_pack_scaling(
     """
     text_low = text.lower()
     item_low = item.item.lower()
-    qty = max(int(item.proto_qty or 1), _battery_name_qty(item_low))
+    qty = max(int(item.proto_qty or 1), _battery_name_qty(item_low), _battery_spec_qty(text_low))
     if qty <= 1 or not spec_capacity_ah:
         return qty, 1.0, 1.0
     nominal_v = 3.2 if chemistry == "lifepo4" else 3.7
@@ -1318,9 +1387,16 @@ def _battery_pack_scaling(
     # that is an integer multiple of the cell nominal voltage, with a cell
     # count matching that multiple (or an nS config), is a series string
     # even without the word "series" (e.g. "18650 Cells (4S pack)" at 14.8V).
+    # The row need not use the word "cell": "18650 Batteries" at 14.8V with
+    # qty 4 is the same series string (pack-named rows are excluded below).
+    item_is_cell_like = (
+        item_is_cells
+        or "batter" in item_low
+        or any(h in item_low for h in _BATTERY_CELL_HINTS)
+    ) and not item_is_pack_component
     series_inferred = False
-    if item_is_cells and voltage_v and _BATTERY_MAH_RE.search(text_low) or (
-        item_is_cells and voltage_v and _BATTERY_AH_RE.search(text_low)
+    if item_is_cell_like and voltage_v and (
+        _BATTERY_MAH_RE.search(text_low) or _BATTERY_AH_RE.search(text_low)
     ):
         ratio = voltage_v / nominal_v
         n_series = round(ratio)
